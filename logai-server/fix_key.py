@@ -1,0 +1,2 @@
+content = open('server.py').read()
+content = content.replace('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', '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) open('server.py', 'w').write(content) print('Done!')
