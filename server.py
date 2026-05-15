@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, send_file
 import openai
 import base64
 import json
@@ -82,6 +82,8 @@ def get_today():
         "total_fats_g": total_fats,
         "meals": today_meals
     })
-
+@app.route('/dashboard')
+def dashboard():
+    return send_file('dashboard.html')
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=8080, debug=True)
