@@ -2,10 +2,12 @@ from flask import Flask, request, jsonify, send_file
 import openai
 import base64
 import json
+Import os
 from datetime import datetime, timedelta
 
 app = Flask(__name__)
-client = openai.OpenAI(api_key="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")
+client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+C7brBEQE1VrC8zOCz5wmasuJW3PQ69MwZGHUcxpgbWsbFgbqw6neUnsSlSNzgEdQvkB2MzocRxT3BlbkFJQ5ITWRsinF4y7IW88sIaJ0TV_neYjd5LGjlaiez5W2xR5w5h5_IUhQus3cYQ6ujB7-KT8fQJgA")
 
 meals = []
 last_detection = {}
