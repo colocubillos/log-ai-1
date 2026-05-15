@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 app = Flask(__name__)
 client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+C7brBEQE1VrC8zOCz5wmasuJW3PQ69MwZGHUcxpgbWsbFgbqw6neUnsSlSNzgEdQvkB2MzocRxT3BlbkFJQ5ITWRsinF4y7IW88sIaJ0TV_neYjd5LGjlaiez5W2xR5w5h5_IUhQus3cYQ6ujB7-KT8fQJgA")
 
 meals = []
 last_detection = {}
@@ -113,5 +114,7 @@ def get_today():
         "meals": today_meals
     })
 
-if __name__ == "__main__":
+if __name__ == "@app.route('/dashboard')
+def dashboard():
+    return send_file('dashboard.html')__main__":
     app.run(host="0.0.0.0", port=8080, debug=True)
