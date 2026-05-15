@@ -34,7 +34,7 @@ def upload_photo():
     photo = request.files['photo']
     image_data = base64.b64encode(photo.read()).decode('utf-8')
 
-    print("Photo received — analyzing with GPT-4o...")
+    print("Photo received - analyzing with GPT-4o...")
 
     response = client.chat.completions.create(
         model="gpt-4o",
@@ -49,15 +49,15 @@ def upload_photo():
     )
 
     raw = response.choices[0].message.content.strip()
-if raw.startswith("```"):
-    raw = raw.split("```")[1]
-    if raw.startswith("json"):
-        raw = raw[4:]
-result = json.loads(raw.strip())
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    result = json.loads(raw.strip())
     print(f"GPT response: {result}")
 
     if result.get("food_detected"):
-        print(f"Food detected: {result.get('dish_name')} — {result.get('calories')} cal")
+        print(f"Food detected: {result.get('dish_name')} - {result.get('calories')} cal")
         conn = get_db()
         cur = conn.cursor()
         cur.execute("INSERT INTO meals (timestamp, data) VALUES (%s, %s)",
