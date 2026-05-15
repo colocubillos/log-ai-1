@@ -48,7 +48,12 @@ def upload_photo():
         max_tokens=300
     )
 
-    result = json.loads(response.choices[0].message.content)
+    raw = response.choices[0].message.content.strip()
+if raw.startswith("```"):
+    raw = raw.split("```")[1]
+    if raw.startswith("json"):
+        raw = raw[4:]
+result = json.loads(raw.strip())
     print(f"GPT response: {result}")
 
     if result.get("food_detected"):
