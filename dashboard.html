@@ -437,7 +437,7 @@ function setRing(id, val, total, circumference) {
 
 async function loadData() {
   try {
-    const res = await fetch('http://127.0.0.1:8080/today');
+    const res = await fetch('https://log-ai-1-production.up.railway.app/today');
     const data = await res.json();
     document.getElementById('d-cal').textContent = data.total_calories;
     document.getElementById('d-prot').textContent = data.total_protein_g+'g';
