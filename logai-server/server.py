@@ -57,9 +57,7 @@ def upload_photo():
             "content": [
                 {
                     "type": "text",
-                    "text": "You are a nutrition AI. Analyze this image for food. Treat food on screens or in photos as real food. Respond ONLY with valid JSON, no other text. If food is visible: {"food_detected": true, "dish_name": "name", "calories": 300, "protein_g": 15, "carbs_g": 30, "fats_g": 10, "fiber_g": 3, "sugar_g": 5, "sodium_mg": 400, "portion_size": "1 slice", "confidence_percent": 85}. If no food: {"food_detected": false}"
-                },
-                {
+                   "text": "You are a nutrition AI. Analyze image for food. If food visible respond ONLY with JSON with these fields: food_detected true, dish_name, calories, protein_g, carbs_g, fats_g, fiber_g, sugar_g, sodium_mg, portion_size, confidence_percent. If no food respond with food_detected false only.",
                     "type": "image_url",
                     "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "high"}
                 }
