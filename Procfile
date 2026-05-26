@@ -1,1 +1,1 @@
-web: python server.py
+web: python logai-server/server.py
