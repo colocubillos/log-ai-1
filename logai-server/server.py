@@ -2,12 +2,11 @@ from flask import Flask, request, jsonify, send_file
 import openai
 import base64
 import json
-Import os
+import os
 from datetime import datetime, timedelta
 
 app = Flask(__name__)
 client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
-C7brBEQE1VrC8zOCz5wmasuJW3PQ69MwZGHUcxpgbWsbFgbqw6neUnsSlSNzgEdQvkB2MzocRxT3BlbkFJQ5ITWRsinF4y7IW88sIaJ0TV_neYjd5LGjlaiez5W2xR5w5h5_IUhQus3cYQ6ujB7-KT8fQJgA")
 
 meals = []
 last_detection = {}
@@ -27,13 +26,13 @@ def is_duplicate(dish_name):
 def dashboard():
     return send_file("dashboard.html")
 
+capture_requested = False
+
 @app.route("/capture", methods=["POST"])
 def request_capture():
     global capture_requested
     capture_requested = True
     return jsonify({"status": "capture requested"})
-
-capture_requested = False
 
 @app.route("/check_capture", methods=["GET"])
 def check_capture():
@@ -58,7 +57,7 @@ def upload_photo():
             "content": [
                 {
                     "type": "text",
-                    "text": "You are a nutrition AI. Analyze this image for food. Treat food on screens or in photos as real food. Respond ONLY with valid JSON, no other text. If food is visible: Respond with JSON only. If food: {food_detected: true, dish_name: name, calories: number, protein_g: number, carbs_g: number, fats_g: number, fiber_g: number, sugar_g: number, sodium_mg: number, portion_size: description, confidence_percent: number}. If no food: {food_detected: false}"
+                    "text": "You are a nutrition AI. Analyze this image for food. Treat food on screens or in photos as real food. Respond ONLY with valid JSON, no other text. If food is visible: {"food_detected": true, "dish_name": "name", "calories": 300, "protein_g": 15, "carbs_g": 30, "fats_g": 10, "fiber_g": 3, "sugar_g": 5, "sodium_mg": 400, "portion_size": "1 slice", "confidence_percent": 85}. If no food: {"food_detected": false}"
                 },
                 {
                     "type": "image_url",
@@ -114,7 +113,6 @@ def get_today():
         "meals": today_meals
     })
 
-if __name__ == "@app.route('/dashboard')
-def dashboard():
-    return send_file('dashboard.html')__main__":
-    app.run(host="0.0.0.0", port=8080, debug=True)
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host="0.0.0.0", port=port, debug=False)
