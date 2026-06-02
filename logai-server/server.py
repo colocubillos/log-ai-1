@@ -29,8 +29,12 @@ def load_meals():
         for i, m in enumerate(meals):
             dish = m["data"].get("dish_name")
             if dish:
+                try:
+                    ts = datetime.fromisoformat(m["timestamp"].replace("Z", "+00:00"))
+                except Exception:
+                    ts = datetime.now(timezone.utc)
                 last_detection[dish] = {
-                    "timestamp": datetime.fromisoformat(m["timestamp"]),
+                    "timestamp": ts,
                     "portion_eaten_percent": m["data"].get("portion_eaten_percent", 100),
                     "meal_index": i
                 }
@@ -199,11 +203,11 @@ def get_today():
     liquids = [m for m in today_meals if m["data"].get("is_liquid")]
     return jsonify({
         "date": today,
-        "total_calories": sum(m["data"].get("calories", 0) for m in today_meals),
-        "total_protein_g": sum(m["data"].get("protein_g", 0) for m in today_meals),
-        "total_carbs_g": sum(m["data"].get("carbs_g", 0) for m in today_meals),
-        "total_fats_g": sum(m["data"].get("fats_g", 0) for m in today_meals),
-        "total_water_ml": sum(m["data"].get("water_ml", 0) for m in today_meals),
+        "total_calories": sum(m["data"].get("calories") or 0 for m in today_meals),
+        "total_protein_g": sum(m["data"].get("protein_g") or 0 for m in today_meals),
+        "total_carbs_g": sum(m["data"].get("carbs_g") or 0 for m in today_meals),
+        "total_fats_g": sum(m["data"].get("fats_g") or 0 for m in today_meals),
+        "total_water_ml": sum(m["data"].get("water_ml") or 0 for m in today_meals),
         "total_liquids": [
             {
                 "name": m["data"].get("dish_name"),
