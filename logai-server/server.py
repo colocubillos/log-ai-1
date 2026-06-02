@@ -150,9 +150,8 @@ def upload_photo():
                 {
                     "role": "system",
                     "content": (
-                        "You are an expert nutritionist AI. You ALWAYS respond with valid JSON only. "
-                        "Never refuse or explain — always return the JSON object requested, even if uncertain. "
-                        "Use your best estimate when the image is unclear."
+                        "You are an expert nutritionist AI. You always respond with valid JSON only. "
+                        "Be precise — only identify what you can clearly see. Do not guess if you are not confident."
                     )
                 },
                 {
@@ -161,15 +160,19 @@ def upload_photo():
                         {
                             "type": "text",
                             "text": (
-                                "Analyze this food image and return JSON:\n\n"
-                                "1. BRAND CHECK: Read any packaging, labels, logos carefully. "
-                                "If you recognize a brand, use its exact nutrition facts.\n\n"
-                                "2. PORTION: Estimate the portion size visible. Full? Half eaten? Multiple servings?\n\n"
-                                "3. CALCULATE: Return macros for the exact portion visible. Estimate if unsure.\n\n"
-                                "Return this exact JSON structure:\n"
+                                "Analyze this food image carefully and return JSON.\n\n"
+                                "RULES:\n"
+                                "- Only identify food you can clearly see with confidence >= 80%\n"
+                                "- BRAND: Read packaging/labels carefully. If you see a brand name, use its exact nutrition facts\n"
+                                "- PORTION: Estimate only the portion actually visible (half eaten? full serving?)\n"
+                                "- is_liquid: ONLY set to true for beverages you drink — water, juice, soda, coffee, tea, "
+                                "milk, smoothie in a glass/bottle/cup. Food like soup, yogurt, or anything eaten with a "
+                                "spoon or fork is NOT liquid (is_liquid: false)\n"
+                                "- If you are not confident enough, set food_detected to false\n\n"
+                                "Return ONLY this JSON:\n"
                                 "{\n"
-                                "  \"food_detected\": true,\n"
-                                "  \"dish_name\": \"specific name with brand if visible\",\n"
+                                "  \"food_detected\": true or false,\n"
+                                "  \"dish_name\": \"specific name with brand if readable\",\n"
                                 "  \"brand\": \"brand name or null\",\n"
                                 "  \"calories\": number,\n"
                                 "  \"protein_g\": number,\n"
@@ -178,10 +181,10 @@ def upload_photo():
                                 "  \"fiber_g\": number,\n"
                                 "  \"sugar_g\": number,\n"
                                 "  \"sodium_mg\": number,\n"
-                                "  \"water_ml\": 0,\n"
-                                "  \"portion_size\": \"detailed visual description\",\n"
+                                "  \"water_ml\": ml if beverage else 0,\n"
+                                "  \"portion_size\": \"visual description\",\n"
                                 "  \"portion_eaten_percent\": 0-100,\n"
-                                "  \"is_liquid\": false,\n"
+                                "  \"is_liquid\": true only for drinkable beverages,\n"
                                 "  \"confidence_percent\": number\n"
                                 "}"
                             )
@@ -211,7 +214,7 @@ def upload_photo():
     except Exception:
         return jsonify({"status": "no_food"})
 
-    if not result.get("food_detected") or result.get("confidence_percent", 0) < 70:
+    if not result.get("food_detected") or result.get("confidence_percent", 0) < 80:
         print(f"Low confidence or no food: {result.get('confidence_percent')}%")
         return jsonify({"status": "no_food"})
 
