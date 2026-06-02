@@ -4,24 +4,59 @@ import base64
 import json
 import os
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 
 app = Flask(__name__)
 client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
+# TODO: Add user authentication here
+# Each user will have their own meals[] and photos/ folder
+# Login will use email + password stored in a database
+# Sessions will be managed with Flask-Login
+
+DATA_FILE = Path(os.environ.get("DATA_FILE", "/tmp/logai_meals.json"))
+
 meals = []
-photo_store = {}   # filename -> raw bytes, kept in memory (no filesystem needed)
-last_detection = {}
+photo_store = {}   # filename -> (bytes, datetime), kept in memory (Railway ephemeral filesystem)
+last_detection = {}  # dish_name -> {"timestamp": dt, "portion_eaten_percent": n, "meal_index": i}
+
+def load_meals():
+    if not DATA_FILE.exists():
+        return
+    try:
+        saved = json.loads(DATA_FILE.read_text())
+        meals.extend(saved.get("meals", []))
+        for i, m in enumerate(meals):
+            dish = m["data"].get("dish_name")
+            if dish:
+                last_detection[dish] = {
+                    "timestamp": datetime.fromisoformat(m["timestamp"]),
+                    "portion_eaten_percent": m["data"].get("portion_eaten_percent", 100),
+                    "meal_index": i
+                }
+        print(f"Loaded {len(meals)} meals from {DATA_FILE}")
+    except Exception as e:
+        print(f"Could not load meals: {e}")
+
+def save_meals():
+    try:
+        DATA_FILE.write_text(json.dumps({"meals": meals}))
+    except Exception as e:
+        print(f"Could not save meals: {e}")
 
 MULTI_PORTION_FOODS = ["pizza","donut","burger","sandwich","taco","sushi","dumpling","wing","nugget","cookie","brownie","muffin","cupcake","slice","roll","pancake","waffle"]
 
 def is_multi_portion(dish_name):
     return any(food in dish_name.lower() for food in MULTI_PORTION_FOODS)
 
-def is_duplicate(dish_name):
-    if dish_name not in last_detection:
-        return False
-    diff = datetime.now(timezone.utc) - last_detection[dish_name]
-    return diff < timedelta(minutes=3 if is_multi_portion(dish_name) else 30)
+def clean_dish_name(name):
+    return "".join(c if c.isalnum() or c in (' ', '-', '_') else '' for c in name).strip().replace(' ', '_')[:40]
+
+def cleanup_old_photos():
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
+    stale = [f for f, (_, ts) in photo_store.items() if ts < cutoff]
+    for f in stale:
+        del photo_store[f]
 
 def utcnow_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -56,6 +91,8 @@ def upload_photo():
     image_data = base64.b64encode(image_bytes).decode("utf-8")
     print("Photo received - analyzing...")
 
+    cleanup_old_photos()
+
     try:
         response = client.chat.completions.create(
             model="gpt-4o",
@@ -65,22 +102,26 @@ def upload_photo():
                     {
                         "type": "text",
                         "text": (
-                            "Look at this image carefully. If there is any food, drink, snack or meal visible "
-                            "(even if blurry, dark, or partially visible), analyze it in detail: "
-                            "estimate portion size (small/medium/large), identify the exact dish, "
-                            "and calculate accurate macros. "
-                            "If there is NO food at all, set food_detected to false. "
-                            "Respond ONLY with valid JSON, no other text: "
-                            "{\"food_detected\": true, \"dish_name\": \"name\", \"portion_size\": \"medium\", "
-                            "\"calories\": 300, \"protein_g\": 15, \"carbs_g\": 30, \"fats_g\": 10, "
-                            "\"fiber_g\": 3, \"sugar_g\": 5, \"sodium_mg\": 400, \"confidence_percent\": 85} "
-                            "or {\"food_detected\": false}"
+                            "You are an expert nutritionist and food recognition AI with knowledge of all major food brands worldwide. Analyze this image carefully.\n\n"
+                            "STEP 1 - IDENTIFY: Look for any visible brand names, packaging, logos on food items. If you see a brand, use its exact nutritional information.\n\n"
+                            "STEP 2 - PORTION: Estimate the exact portion size visually. Consider: is it half eaten? A single serving? Multiple servings? A large plate?\n\n"
+                            "STEP 3 - LIQUIDS: Count ALL liquids including water, coffee, juice, soda. Estimate volume in ml.\n\n"
+                            "STEP 4 - CALCULATE: Based on brand data or visual estimation, calculate precise macros for the EXACT portion visible.\n\n"
+                            "Respond ONLY with JSON:\n"
+                            "If food or liquid detected:\n"
+                            "{\"food_detected\": true, \"dish_name\": \"specific name with brand if visible\", "
+                            "\"brand\": \"brand name or null\", \"calories\": number, \"protein_g\": number, "
+                            "\"carbs_g\": number, \"fats_g\": number, \"fiber_g\": number, \"sugar_g\": number, "
+                            "\"sodium_mg\": number, \"water_ml\": number, \"portion_size\": \"detailed description\", "
+                            "\"portion_eaten_percent\": number, \"servings\": number, \"confidence_percent\": number, "
+                            "\"is_liquid\": true or false}\n"
+                            "If nothing detected: {\"food_detected\": false}"
                         )
                     },
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}}
                 ]
             }],
-            max_tokens=400
+            max_tokens=600
         )
     except Exception as e:
         print(f"OpenAI error: {e}")
@@ -102,16 +143,34 @@ def upload_photo():
 
     if result.get("food_detected"):
         dish = result.get("dish_name", "unknown")
-        if is_duplicate(dish):
-            print(f"Duplicate: {dish} - skipping")
-            return jsonify({"status": "duplicate"})
-        last_detection[dish] = datetime.now(timezone.utc)
+        new_portion = result.get("portion_eaten_percent", 100)
+        now = datetime.now(timezone.utc)
+        window = timedelta(minutes=2 if is_multi_portion(dish) else 30)
 
-        # Store photo in memory — no filesystem needed
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        filename = f"{ts}.jpg"
-        photo_store[filename] = image_bytes
-        print(f"Photo stored in memory: {filename} ({len(image_bytes)} bytes)")
+        if dish in last_detection:
+            prev = last_detection[dish]
+            age = now - prev["timestamp"]
+            if age < window:
+                prev_portion = prev.get("portion_eaten_percent", 0)
+                if new_portion > prev_portion:
+                    # Still eating the same dish — update in place
+                    idx = prev["meal_index"]
+                    if 0 <= idx < len(meals):
+                        meals[idx]["data"] = result
+                        meals[idx]["timestamp"] = utcnow_iso()
+                        last_detection[dish]["portion_eaten_percent"] = new_portion
+                        last_detection[dish]["timestamp"] = now
+                        save_meals()
+                        print(f"Updated: {dish} portion {prev_portion}% -> {new_portion}%")
+                        return jsonify({"status": "updated", "meal": meals[idx]})
+                else:
+                    print(f"Duplicate: {dish} - skipping")
+                    return jsonify({"status": "duplicate"})
+
+        ts = now.strftime("%Y%m%d_%H%M%S")
+        safe_dish = clean_dish_name(dish)
+        filename = f"{ts}_{safe_dish}.jpg"
+        photo_store[filename] = (image_bytes, now)
 
         meal = {
             "timestamp": utcnow_iso(),
@@ -119,6 +178,12 @@ def upload_photo():
             "data": result
         }
         meals.append(meal)
+        last_detection[dish] = {
+            "timestamp": now,
+            "portion_eaten_percent": new_portion,
+            "meal_index": len(meals) - 1
+        }
+        save_meals()
         print(f"Logged: {dish} - {result.get('calories')} cal")
         return jsonify({"status": "saved", "meal": meal})
     else:
@@ -133,28 +198,42 @@ def get_meals():
 def get_today():
     today = datetime.now(timezone.utc).date().isoformat()
     today_meals = [m for m in meals if m["timestamp"].startswith(today)]
+    liquids = [m for m in today_meals if m["data"].get("is_liquid")]
     return jsonify({
         "date": today,
         "total_calories": sum(m["data"].get("calories", 0) for m in today_meals),
         "total_protein_g": sum(m["data"].get("protein_g", 0) for m in today_meals),
         "total_carbs_g": sum(m["data"].get("carbs_g", 0) for m in today_meals),
         "total_fats_g": sum(m["data"].get("fats_g", 0) for m in today_meals),
+        "total_water_ml": sum(m["data"].get("water_ml", 0) for m in today_meals),
+        "total_liquids": [
+            {
+                "name": m["data"].get("dish_name"),
+                "water_ml": m["data"].get("water_ml", 0),
+                "calories": m["data"].get("calories", 0)
+            }
+            for m in liquids
+        ],
         "meals": today_meals
     })
 
 @app.route("/photos", methods=["GET"])
 def list_photos():
-    return jsonify(sorted(photo_store.keys()))
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
+    recent = sorted(f for f, (_, ts) in photo_store.items() if ts >= cutoff)
+    return jsonify(recent)
 
 @app.route("/photos/<filename>", methods=["GET"])
 def get_photo(filename):
     if filename not in photo_store:
         return jsonify({"error": "Not found"}), 404
-    return Response(photo_store[filename], mimetype="image/jpeg")
+    return Response(photo_store[filename][0], mimetype="image/jpeg")
 
 @app.route("/gallery", methods=["GET"])
 def gallery():
     return send_file(os.path.join(os.path.dirname(__file__), "gallery.html"))
+
+load_meals()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
