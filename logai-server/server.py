@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, request, jsonify, send_file, send_from_directory
 import openai
 import base64
 import json
@@ -8,10 +8,13 @@ from datetime import datetime, timedelta
 app = Flask(__name__)
 client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PHOTOS_DIR = os.path.join(BASE_DIR, "photos")
+
 meals = []
 last_detection = {}
 
-os.makedirs("photos", exist_ok=True)
+os.makedirs(PHOTOS_DIR, exist_ok=True)
 
 MULTI_PORTION_FOODS = ["pizza","donut","burger","sandwich","taco","sushi","dumpling","wing","nugget","cookie","brownie","muffin","cupcake","slice","roll","pancake","waffle"]
 
@@ -132,7 +135,7 @@ def upload_photo():
 
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"{ts}.jpg"
-        with open(os.path.join("photos", filename), "wb") as f:
+        with open(os.path.join(PHOTOS_DIR, filename), "wb") as f:
             f.write(image_bytes)
         print(f"Photo saved: {filename}")
 
@@ -167,17 +170,14 @@ def get_today():
 
 @app.route("/photos", methods=["GET"])
 def list_photos():
-    if not os.path.exists("photos"):
+    if not os.path.exists(PHOTOS_DIR):
         return jsonify([])
-    files = sorted(f for f in os.listdir("photos") if f.endswith(".jpg"))
+    files = sorted(f for f in os.listdir(PHOTOS_DIR) if f.endswith(".jpg"))
     return jsonify(files)
 
 @app.route("/photos/<filename>", methods=["GET"])
 def get_photo(filename):
-    path = os.path.join("photos", filename)
-    if not os.path.exists(path):
-        return jsonify({"error": "Not found"}), 404
-    return send_file(path, mimetype="image/jpeg")
+    return send_from_directory(PHOTOS_DIR, filename)
 
 @app.route("/gallery", methods=["GET"])
 def gallery():
