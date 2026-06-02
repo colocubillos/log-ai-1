@@ -25,6 +25,7 @@ DATA_FILE = Path(os.environ.get("DATA_FILE", "/tmp/logai_meals.json"))
 meals = []
 photo_store = {}   # filename -> (bytes, datetime), kept in memory (Railway ephemeral filesystem)
 last_detection = {}  # dish_name -> {"timestamp": dt, "portion_eaten_percent": n, "meal_index": i}
+last_upload_bytes = None  # last raw image received, for debugging
 
 def load_meals():
     if not DATA_FILE.exists():
@@ -96,10 +97,12 @@ def upload_photo():
     if "photo" not in request.files:
         return jsonify({"error": "No photo"}), 400
 
+    global last_upload_bytes
     photo = request.files["photo"]
     image_bytes = photo.read()
+    last_upload_bytes = image_bytes
     image_data = base64.b64encode(image_bytes).decode("utf-8")
-    print("Photo received - analyzing...")
+    print(f"Photo received ({len(image_bytes)} bytes) - analyzing...")
 
     cleanup_old_photos()
 
@@ -236,6 +239,12 @@ def get_photo(filename):
     if filename not in photo_store:
         return jsonify({"error": "Not found"}), 404
     return Response(photo_store[filename][0], mimetype="image/jpeg")
+
+@app.route("/debug_photo", methods=["GET"])
+def debug_photo():
+    if not last_upload_bytes:
+        return jsonify({"error": "No photo received yet"}), 404
+    return Response(last_upload_bytes, mimetype="image/jpeg")
 
 @app.route("/gallery", methods=["GET"])
 def gallery():
