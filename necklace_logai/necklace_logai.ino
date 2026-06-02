@@ -145,6 +145,6 @@ void setup() {
 void loop() {
   Serial.println("Taking photo...");
   sendPhoto();
-  Serial.println("Waiting 5 seconds...");
-  delay(5000);
+  Serial.println("Waiting 10 seconds...");
+  delay(10000);
 }
