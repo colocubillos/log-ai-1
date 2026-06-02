@@ -4,7 +4,7 @@
 
 const char* ssid = "iPhone Colo";
 const char* password = "colo3131";
-const char* serverUrl = "http://172.20.10.6:8080/upload";
+const char* serverUrl = "https://log-ai-1-production.up.railway.app/upload";
 
 // Exact pins from official Seeed XIAO ESP32S3 Sense example
 #define PWDN_GPIO_NUM     -1
@@ -93,6 +93,7 @@ void sendPhoto() {
 
   HTTPClient http;
   http.begin(serverUrl);
+  http.setInsecure();  // Railway uses HTTPS, skip cert verification on ESP32
   http.setTimeout(30000);
 
   String boundary = "----logai";
@@ -137,6 +138,6 @@ void setup() {
 void loop() {
   Serial.println("Taking photo...");
   sendPhoto();
-  Serial.println("Waiting 1 minute...");
-  delay(60000);
+  Serial.println("Waiting 10 seconds...");
+  delay(10000);
 }
