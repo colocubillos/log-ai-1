@@ -37,33 +37,36 @@ a.back{font-size:13px;color:#999;text-decoration:none}
 <div class="refresh-hint" id="hint"></div>
 
 <script>
-const BASE = '';
+const BASE = 'https://log-ai-1-production.up.railway.app';
 
 async function load() {
-  const res = await fetch(`${BASE}/today`);
-  const data = await res.json();
   const grid = document.getElementById('grid');
+  try {
+    const res = await fetch(`${BASE}/today`);
+    if (!res.ok) throw new Error(`Server error ${res.status}`);
+    const data = await res.json();
 
-  const withPhotos = (data.meals || []).filter(m => m.photo_filename).reverse();
+    const withPhotos = (data.meals || []).filter(m => m.photo_filename).reverse();
 
-  if (!withPhotos.length) {
-    grid.innerHTML = '<div class="empty">📷<p>No photos yet — point the collar at food!</p></div>';
-    return;
+    if (!withPhotos.length) {
+      grid.innerHTML = '<div class="empty">📷<p>No photos yet</p><p style="font-size:12px;margin-top:6px">Point the collar at food and they\'ll appear here automatically</p></div>';
+    } else {
+      grid.innerHTML = withPhotos.map(m => {
+        const t = new Date(m.timestamp).toLocaleTimeString('en-US', {hour:'2-digit', minute:'2-digit'});
+        return `<div class="photo-card">
+          <img src="${BASE}/photos/${m.photo_filename}" alt="${m.data.dish_name}" loading="lazy">
+          <div class="photo-info">
+            <div class="photo-dish">${m.data.dish_name}</div>
+            <div class="photo-time">${t}</div>
+            <div class="photo-cal">${m.data.calories} cal</div>
+          </div>
+        </div>`;
+      }).join('');
+      document.getElementById('hint').textContent = `${withPhotos.length} photo${withPhotos.length !== 1 ? 's' : ''} today · refreshes every 10s`;
+    }
+  } catch(e) {
+    grid.innerHTML = `<div class="empty">⚠️<p>Can't connect to server</p><p style="font-size:12px;margin-top:6px">${e.message}</p></div>`;
   }
-
-  grid.innerHTML = withPhotos.map(m => {
-    const t = new Date(m.timestamp).toLocaleTimeString('en-US', {hour:'2-digit', minute:'2-digit'});
-    return `<div class="photo-card">
-      <img src="${BASE}/photos/${m.photo_filename}" alt="${m.data.dish_name}" loading="lazy">
-      <div class="photo-info">
-        <div class="photo-dish">${m.data.dish_name}</div>
-        <div class="photo-time">${t}</div>
-        <div class="photo-cal">${m.data.calories} cal</div>
-      </div>
-    </div>`;
-  }).join('');
-
-  document.getElementById('hint').textContent = `${withPhotos.length} photo${withPhotos.length !== 1 ? 's' : ''} today · refreshes every 10s`;
 }
 
 load();
