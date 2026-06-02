@@ -54,30 +54,10 @@ def upload_photo():
     photo = request.files["photo"]
     image_bytes = photo.read()
     image_data = base64.b64encode(image_bytes).decode("utf-8")
-    print("Photo received - step 1: detecting food...")
+    print("Photo received - analyzing...")
 
     try:
-        # Step 1: quick yes/no food check
-        step1 = client.chat.completions.create(
-            model="gpt-4o",
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Is there any food, drink, snack, meal, or edible item visible in this image? Even if slightly blurry or dark, answer 'yes' if you can make out any food at all. Answer only 'yes' or 'no'."},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}}
-                ]
-            }],
-            max_tokens=5
-        )
-        food_present = step1.choices[0].message.content.strip().lower().startswith("yes")
-        print(f"Food present: {food_present}")
-
-        if not food_present:
-            return jsonify({"status": "no_food"})
-
-        # Step 2: deep analysis
-        print("Step 2: deep food analysis...")
-        step2 = client.chat.completions.create(
+        response = client.chat.completions.create(
             model="gpt-4o",
             messages=[{
                 "role": "user",
@@ -85,15 +65,16 @@ def upload_photo():
                     {
                         "type": "text",
                         "text": (
-                            "Analyze this food image in detail. "
-                            "Estimate portion size visually (small/medium/large), identify the exact dish, "
+                            "Look at this image carefully. If there is any food, drink, snack or meal visible "
+                            "(even if blurry, dark, or partially visible), analyze it in detail: "
+                            "estimate portion size (small/medium/large), identify the exact dish, "
                             "and calculate accurate macros. "
-                            "If the food is unclear, describe what you see and make your best estimate. "
-                            "Treat food on screens or in photos as real food. "
+                            "If there is NO food at all, set food_detected to false. "
                             "Respond ONLY with valid JSON, no other text: "
                             "{\"food_detected\": true, \"dish_name\": \"name\", \"portion_size\": \"medium\", "
                             "\"calories\": 300, \"protein_g\": 15, \"carbs_g\": 30, \"fats_g\": 10, "
-                            "\"fiber_g\": 3, \"sugar_g\": 5, \"sodium_mg\": 400, \"confidence_percent\": 85}"
+                            "\"fiber_g\": 3, \"sugar_g\": 5, \"sodium_mg\": 400, \"confidence_percent\": 85} "
+                            "or {\"food_detected\": false}"
                         )
                     },
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}}
@@ -105,7 +86,7 @@ def upload_photo():
         print(f"OpenAI error: {e}")
         return jsonify({"error": str(e)}), 500
 
-    content = step2.choices[0].message.content.strip()
+    content = response.choices[0].message.content.strip()
     print("GPT:", content)
 
     if content.startswith("```"):
