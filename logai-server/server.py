@@ -15,19 +15,18 @@ def add_cors(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     return response
-client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
-# TODO: Add user authentication here
-# Each user will have their own meals[] and photos/ folder
-# Login will use email + password stored in a database
-# Sessions will be managed with Flask-Login
+client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
 DATA_FILE = Path(os.environ.get("DATA_FILE", "/tmp/logai_meals.json"))
 
 meals = []
-photo_store = {}   # filename -> (bytes, datetime), kept in memory (Railway ephemeral filesystem)
+photo_store = {}   # filename -> (bytes, datetime)
 last_detection = {}  # dish_name -> {"timestamp": dt, "portion_eaten_percent": n, "meal_index": i}
-last_upload_bytes = None  # last raw image received, for debugging
+last_upload_bytes = None
+
+DUPLICATE_WINDOW_MINUTES = 20
+PORTION_INCREASE_THRESHOLD = 15  # percent
 
 def load_meals():
     if not DATA_FILE.exists():
@@ -57,11 +56,6 @@ def save_meals():
     except Exception as e:
         print(f"Could not save meals: {e}")
 
-MULTI_PORTION_FOODS = ["pizza","donut","burger","sandwich","taco","sushi","dumpling","wing","nugget","cookie","brownie","muffin","cupcake","slice","roll","pancake","waffle"]
-
-def is_multi_portion(dish_name):
-    return any(food in dish_name.lower() for food in MULTI_PORTION_FOODS)
-
 def clean_dish_name(name):
     return "".join(c if c.isalnum() or c in (' ', '-', '_') else '' for c in name).strip().replace(' ', '_')[:40]
 
@@ -73,6 +67,21 @@ def cleanup_old_photos():
 
 def utcnow_iso():
     return datetime.now(timezone.utc).isoformat()
+
+def enhance_image(image_bytes):
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        img = ImageEnhance.Sharpness(img).enhance(2.5)
+        img = ImageEnhance.Contrast(img).enhance(1.5)
+        img = ImageEnhance.Brightness(img).enhance(1.3)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+    except Exception:
+        return image_bytes
+
+def log_tokens(step, usage):
+    print(f"[tokens] {step}: prompt={usage.prompt_tokens} completion={usage.completion_tokens} total={usage.total_tokens}")
 
 @app.route("/")
 def dashboard():
@@ -103,26 +112,38 @@ def upload_photo():
     photo = request.files["photo"]
     image_bytes = photo.read()
     last_upload_bytes = image_bytes
-
-    # Enhance image before sending to GPT: sharpen, boost contrast and brightness
-    try:
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        img = ImageEnhance.Sharpness(img).enhance(2.5)
-        img = ImageEnhance.Contrast(img).enhance(1.5)
-        img = ImageEnhance.Brightness(img).enhance(1.3)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=90)
-        image_bytes_enhanced = buf.getvalue()
-    except Exception:
-        image_bytes_enhanced = image_bytes
-
-    image_data = base64.b64encode(image_bytes_enhanced).decode("utf-8")
-    print(f"Photo received ({len(image_bytes)} bytes) - analyzing...")
+    print(f"Photo received ({len(image_bytes)} bytes)")
 
     cleanup_old_photos()
+    enhanced = enhance_image(image_bytes)
+    image_data = base64.b64encode(enhanced).decode("utf-8")
 
+    # STEP 1 — quick YES/NO check with gpt-4o-mini (cheap)
     try:
-        response = client.chat.completions.create(
+        step1 = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Is there food or a drink visible in this image? Reply only: YES or NO"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "low"}}
+                ]
+            }],
+            max_tokens=5
+        )
+        log_tokens("step1", step1.usage)
+        answer = step1.choices[0].message.content.strip().upper()
+        print(f"Step1 food check: {answer}")
+    except Exception as e:
+        print(f"Step1 error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+    if "YES" not in answer:
+        return jsonify({"status": "no_food"})
+
+    # STEP 2 — deep analysis with gpt-4o (only when food confirmed)
+    try:
+        step2 = client.chat.completions.create(
             model="gpt-4o",
             messages=[{
                 "role": "user",
@@ -130,37 +151,45 @@ def upload_photo():
                     {
                         "type": "text",
                         "text": (
-                            "You are a precise food recognition and nutrition AI.\n\n"
-                            "TASK: Analyze this image and identify any food or drink present.\n\n"
-                            "BRAND DETECTION: Carefully read any text, logos, or packaging visible. "
-                            "If you can identify the brand, use its exact official nutritional information.\n\n"
-                            "ACCURACY RULES:\n"
-                            "- Only detect food/drink you are genuinely confident about (confidence >= 70%)\n"
-                            "- If you see packaging, read the brand name carefully before estimating macros\n"
-                            "- Estimate the exact portion visible, not a full serving if only part is shown\n"
-                            "- If the image is unclear but you can still identify the food type, proceed\n"
-                            "- Set food_detected to false ONLY if there is truly no food or drink visible\n\n"
-                            "Respond ONLY with valid JSON:\n"
-                            "{\"food_detected\": true, \"dish_name\": \"specific name, include brand if readable\", "
-                            "\"brand\": \"exact brand name or null\", \"calories\": number, \"protein_g\": number, "
-                            "\"carbs_g\": number, \"fats_g\": number, \"fiber_g\": number, \"sugar_g\": number, "
-                            "\"sodium_mg\": number, \"water_ml\": number, \"portion_size\": \"detailed description\", "
-                            "\"portion_eaten_percent\": number, \"servings\": number, \"confidence_percent\": number, "
-                            "\"is_liquid\": true or false}\n"
-                            "or {\"food_detected\": false}"
+                            "You are an expert nutritionist with knowledge of all food brands worldwide.\n"
+                            "Analyze this food image:\n\n"
+                            "1. BRAND CHECK: Look for any packaging, labels, logos. If you see a brand "
+                            "(Oikos, Coca-Cola, Lays, etc), use its EXACT nutrition facts per serving shown.\n\n"
+                            "2. PORTION: Estimate portion size visually. Is it half eaten? Full serving? "
+                            "Multiple servings? Be specific.\n\n"
+                            "3. CALCULATE: Return accurate macros for the exact portion visible.\n\n"
+                            "Respond ONLY with this JSON, no extra text:\n"
+                            "{\n"
+                            "  \"food_detected\": true,\n"
+                            "  \"dish_name\": \"specific name with brand if visible\",\n"
+                            "  \"brand\": \"brand name or null\",\n"
+                            "  \"calories\": number,\n"
+                            "  \"protein_g\": number,\n"
+                            "  \"carbs_g\": number,\n"
+                            "  \"fats_g\": number,\n"
+                            "  \"fiber_g\": number,\n"
+                            "  \"sugar_g\": number,\n"
+                            "  \"sodium_mg\": number,\n"
+                            "  \"water_ml\": 0 or estimated ml if liquid,\n"
+                            "  \"portion_size\": \"detailed visual description\",\n"
+                            "  \"portion_eaten_percent\": 0-100,\n"
+                            "  \"is_liquid\": true or false,\n"
+                            "  \"confidence_percent\": number\n"
+                            "}"
                         )
                     },
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}}
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "high"}}
                 ]
             }],
             max_tokens=600
         )
+        log_tokens("step2", step2.usage)
     except Exception as e:
-        print(f"OpenAI error: {e}")
+        print(f"Step2 error: {e}")
         return jsonify({"error": str(e)}), 500
 
-    content = response.choices[0].message.content.strip()
-    print("GPT:", content)
+    content = step2.choices[0].message.content.strip()
+    print(f"GPT analysis: {content}")
 
     if content.startswith("```"):
         content = content.split("```")[1]
@@ -171,56 +200,55 @@ def upload_photo():
     try:
         result = json.loads(content)
     except Exception:
-        result = {"food_detected": False}
-
-    if result.get("food_detected") and result.get("confidence_percent", 0) >= 70:
-        dish = result.get("dish_name", "unknown")
-        new_portion = result.get("portion_eaten_percent", 100)
-        now = datetime.now(timezone.utc)
-        window = timedelta(minutes=2 if is_multi_portion(dish) else 30)
-
-        if dish in last_detection:
-            prev = last_detection[dish]
-            age = now - prev["timestamp"]
-            if age < window:
-                prev_portion = prev.get("portion_eaten_percent", 0)
-                if new_portion > prev_portion:
-                    # Still eating the same dish — update in place
-                    idx = prev["meal_index"]
-                    if 0 <= idx < len(meals):
-                        meals[idx]["data"] = result
-                        meals[idx]["timestamp"] = utcnow_iso()
-                        last_detection[dish]["portion_eaten_percent"] = new_portion
-                        last_detection[dish]["timestamp"] = now
-                        save_meals()
-                        print(f"Updated: {dish} portion {prev_portion}% -> {new_portion}%")
-                        return jsonify({"status": "updated", "meal": meals[idx]})
-                else:
-                    print(f"Duplicate: {dish} - skipping")
-                    return jsonify({"status": "duplicate"})
-
-        ts = now.strftime("%Y%m%d_%H%M%S")
-        safe_dish = clean_dish_name(dish)
-        filename = f"{ts}_{safe_dish}.jpg"
-        photo_store[filename] = (image_bytes, now)
-
-        meal = {
-            "timestamp": utcnow_iso(),
-            "photo_filename": filename,
-            "data": result
-        }
-        meals.append(meal)
-        last_detection[dish] = {
-            "timestamp": now,
-            "portion_eaten_percent": new_portion,
-            "meal_index": len(meals) - 1
-        }
-        save_meals()
-        print(f"Logged: {dish} - {result.get('calories')} cal")
-        return jsonify({"status": "saved", "meal": meal})
-    else:
-        print("No food in analysis result")
         return jsonify({"status": "no_food"})
+
+    if not result.get("food_detected") or result.get("confidence_percent", 0) < 70:
+        print(f"Low confidence or no food: {result.get('confidence_percent')}%")
+        return jsonify({"status": "no_food"})
+
+    dish = result.get("dish_name", "unknown")
+    new_portion = result.get("portion_eaten_percent", 100)
+    now = datetime.now(timezone.utc)
+    window = timedelta(minutes=DUPLICATE_WINDOW_MINUTES)
+
+    if dish in last_detection:
+        prev = last_detection[dish]
+        age = now - prev["timestamp"]
+        if age < window:
+            prev_portion = prev.get("portion_eaten_percent", 0)
+            portion_increase = new_portion - prev_portion
+            if portion_increase >= PORTION_INCREASE_THRESHOLD:
+                # Significant portion increase — update in place proportionally
+                idx = prev["meal_index"]
+                if 0 <= idx < len(meals):
+                    old_cal = meals[idx]["data"].get("calories", 0) or 0
+                    scale = new_portion / prev_portion if prev_portion > 0 else 1
+                    result["calories"] = round(old_cal * scale)
+                    meals[idx]["data"] = result
+                    meals[idx]["timestamp"] = utcnow_iso()
+                    last_detection[dish]["portion_eaten_percent"] = new_portion
+                    last_detection[dish]["timestamp"] = now
+                    save_meals()
+                    print(f"Updated: {dish} portion {prev_portion}% -> {new_portion}% ({old_cal} -> {result['calories']} cal)")
+                    return jsonify({"status": "updated", "meal": meals[idx]})
+            else:
+                print(f"Duplicate skip: {dish} (portion +{portion_increase}% < {PORTION_INCREASE_THRESHOLD}%)")
+                return jsonify({"status": "duplicate"})
+
+    ts = now.strftime("%Y%m%d_%H%M%S")
+    filename = f"{ts}_{clean_dish_name(dish)}.jpg"
+    photo_store[filename] = (image_bytes, now)
+
+    meal = {"timestamp": utcnow_iso(), "photo_filename": filename, "data": result}
+    meals.append(meal)
+    last_detection[dish] = {
+        "timestamp": now,
+        "portion_eaten_percent": new_portion,
+        "meal_index": len(meals) - 1
+    }
+    save_meals()
+    print(f"Logged: {dish} - {result.get('calories')} cal")
+    return jsonify({"status": "saved", "meal": meal})
 
 @app.route("/meals", methods=["GET"])
 def get_meals():
@@ -239,11 +267,7 @@ def get_today():
         "total_fats_g": sum(m["data"].get("fats_g") or 0 for m in today_meals),
         "total_water_ml": sum(m["data"].get("water_ml") or 0 for m in today_meals),
         "total_liquids": [
-            {
-                "name": m["data"].get("dish_name"),
-                "water_ml": m["data"].get("water_ml", 0),
-                "calories": m["data"].get("calories", 0)
-            }
+            {"name": m["data"].get("dish_name"), "water_ml": m["data"].get("water_ml", 0), "calories": m["data"].get("calories", 0)}
             for m in liquids
         ],
         "meals": today_meals

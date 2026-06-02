@@ -48,8 +48,8 @@ bool initCamera() {
   config.pixel_format = PIXFORMAT_JPEG;
   config.grab_mode    = CAMERA_GRAB_LATEST;
   config.fb_location  = CAMERA_FB_IN_PSRAM;
-  config.frame_size   = FRAMESIZE_QVGA;
-  config.jpeg_quality = 12;
+  config.frame_size   = FRAMESIZE_SVGA;
+  config.jpeg_quality = 8;
   config.fb_count     = 2;
 
   if (psramFound()) {
@@ -58,7 +58,7 @@ bool initCamera() {
     Serial.println("No PSRAM — adjusting config");
     config.fb_location = CAMERA_FB_IN_DRAM;
     config.fb_count    = 1;
-    config.frame_size  = FRAMESIZE_QVGA;
+    config.frame_size  = FRAMESIZE_SVGA;
   }
 
   esp_err_t err = esp_camera_init(&config);
@@ -145,6 +145,6 @@ void setup() {
 void loop() {
   Serial.println("Taking photo...");
   sendPhoto();
-  Serial.println("Waiting 10 seconds...");
-  delay(10000);
+  Serial.println("Waiting 5 seconds...");
+  delay(5000);
 }
