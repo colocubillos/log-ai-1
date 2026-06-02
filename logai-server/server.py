@@ -71,11 +71,11 @@ def utcnow_iso():
 def enhance_image(image_bytes):
     try:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        img = ImageEnhance.Sharpness(img).enhance(2.5)
-        img = ImageEnhance.Contrast(img).enhance(1.5)
-        img = ImageEnhance.Brightness(img).enhance(1.3)
+        img = ImageEnhance.Sharpness(img).enhance(3.0)
+        img = ImageEnhance.Contrast(img).enhance(1.8)
+        img = ImageEnhance.Brightness(img).enhance(1.1)  # subtle — over-brightening washes out brand colors
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=90)
+        img.save(buf, format="JPEG", quality=95)
         return buf.getvalue()
     except Exception:
         return image_bytes
@@ -163,11 +163,14 @@ def upload_photo():
                                 "Analyze this food image carefully and return JSON.\n\n"
                                 "RULES:\n"
                                 "- Only identify food you can clearly see with confidence >= 80%\n"
-                                "- BRAND: Read packaging/labels carefully. If you see a brand name, use its exact nutrition facts\n"
+                                "- BRAND: Read packaging/labels carefully. If text is blurry, use the packaging "
+                                "color, shape, and logo to identify the brand — e.g. red/white can = Coca-Cola, "
+                                "brown powder box with rabbit = Nesquik, blue yogurt cup = Oikos, etc. "
+                                "Always name the brand if you can identify it visually even without reading text.\n"
                                 "- PORTION: Estimate only the portion actually visible (half eaten? full serving?)\n"
-                                "- is_liquid: ONLY set to true for beverages you drink — water, juice, soda, coffee, tea, "
-                                "milk, smoothie in a glass/bottle/cup. Food like soup, yogurt, or anything eaten with a "
-                                "spoon or fork is NOT liquid (is_liquid: false)\n"
+                                "- is_liquid: ONLY set to true for beverages you drink from a glass, bottle, or cup — "
+                                "water, juice, soda, coffee, tea, milk, smoothie. "
+                                "Yogurt, soup, or anything eaten with a spoon/fork is NOT liquid (is_liquid: false)\n"
                                 "- If you are not confident enough, set food_detected to false\n\n"
                                 "Return ONLY this JSON:\n"
                                 "{\n"
