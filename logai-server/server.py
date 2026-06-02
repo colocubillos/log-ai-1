@@ -145,42 +145,51 @@ def upload_photo():
     try:
         step2 = client.chat.completions.create(
             model="gpt-4o",
-            messages=[{
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "You are an expert nutritionist with knowledge of all food brands worldwide.\n"
-                            "Analyze this food image:\n\n"
-                            "1. BRAND CHECK: Look for any packaging, labels, logos. If you see a brand "
-                            "(Oikos, Coca-Cola, Lays, etc), use its EXACT nutrition facts per serving shown.\n\n"
-                            "2. PORTION: Estimate portion size visually. Is it half eaten? Full serving? "
-                            "Multiple servings? Be specific.\n\n"
-                            "3. CALCULATE: Return accurate macros for the exact portion visible.\n\n"
-                            "Respond ONLY with this JSON, no extra text:\n"
-                            "{\n"
-                            "  \"food_detected\": true,\n"
-                            "  \"dish_name\": \"specific name with brand if visible\",\n"
-                            "  \"brand\": \"brand name or null\",\n"
-                            "  \"calories\": number,\n"
-                            "  \"protein_g\": number,\n"
-                            "  \"carbs_g\": number,\n"
-                            "  \"fats_g\": number,\n"
-                            "  \"fiber_g\": number,\n"
-                            "  \"sugar_g\": number,\n"
-                            "  \"sodium_mg\": number,\n"
-                            "  \"water_ml\": 0 or estimated ml if liquid,\n"
-                            "  \"portion_size\": \"detailed visual description\",\n"
-                            "  \"portion_eaten_percent\": 0-100,\n"
-                            "  \"is_liquid\": true or false,\n"
-                            "  \"confidence_percent\": number\n"
-                            "}"
-                        )
-                    },
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "high"}}
-                ]
-            }],
+            response_format={"type": "json_object"},
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an expert nutritionist AI. You ALWAYS respond with valid JSON only. "
+                        "Never refuse or explain — always return the JSON object requested, even if uncertain. "
+                        "Use your best estimate when the image is unclear."
+                    )
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Analyze this food image and return JSON:\n\n"
+                                "1. BRAND CHECK: Read any packaging, labels, logos carefully. "
+                                "If you recognize a brand, use its exact nutrition facts.\n\n"
+                                "2. PORTION: Estimate the portion size visible. Full? Half eaten? Multiple servings?\n\n"
+                                "3. CALCULATE: Return macros for the exact portion visible. Estimate if unsure.\n\n"
+                                "Return this exact JSON structure:\n"
+                                "{\n"
+                                "  \"food_detected\": true,\n"
+                                "  \"dish_name\": \"specific name with brand if visible\",\n"
+                                "  \"brand\": \"brand name or null\",\n"
+                                "  \"calories\": number,\n"
+                                "  \"protein_g\": number,\n"
+                                "  \"carbs_g\": number,\n"
+                                "  \"fats_g\": number,\n"
+                                "  \"fiber_g\": number,\n"
+                                "  \"sugar_g\": number,\n"
+                                "  \"sodium_mg\": number,\n"
+                                "  \"water_ml\": 0,\n"
+                                "  \"portion_size\": \"detailed visual description\",\n"
+                                "  \"portion_eaten_percent\": 0-100,\n"
+                                "  \"is_liquid\": false,\n"
+                                "  \"confidence_percent\": number\n"
+                                "}"
+                            )
+                        },
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "high"}}
+                    ]
+                }
+            ],
             max_tokens=600
         )
         log_tokens("step2", step2.usage)
