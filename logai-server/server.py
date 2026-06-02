@@ -1,4 +1,5 @@
 from flask import Flask, request, jsonify, send_file, Response
+from flask_cors import CORS
 import openai
 import base64
 import json
@@ -7,6 +8,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 app = Flask(__name__)
+CORS(app)
 client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
 # TODO: Add user authentication here
