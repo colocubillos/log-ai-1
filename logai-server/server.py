@@ -11,6 +11,8 @@ client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 meals = []
 last_detection = {}
 
+os.makedirs("photos", exist_ok=True)
+
 MULTI_PORTION_FOODS = ["pizza","donut","burger","sandwich","taco","sushi","dumpling","wing","nugget","cookie","brownie","muffin","cupcake","slice","roll","pancake","waffle"]
 
 def is_multi_portion(dish_name):
@@ -46,27 +48,68 @@ def check_capture():
 def upload_photo():
     if "photo" not in request.files:
         return jsonify({"error": "No photo"}), 400
-    photo = request.files["photo"]
-    image_data = base64.b64encode(photo.read()).decode("utf-8")
-    print("Photo received - analyzing...")
 
-    response = client.chat.completions.create(
+    photo = request.files["photo"]
+    image_bytes = photo.read()
+    image_data = base64.b64encode(image_bytes).decode("utf-8")
+    print("Photo received - step 1: detecting food...")
+
+    # Step 1: quick yes/no food check
+    step1 = client.chat.completions.create(
         model="gpt-4o",
         messages=[{
             "role": "user",
             "content": [
                 {
                     "type": "text",
-                   "text": "You are a nutrition AI. Analyze image for food. If food visible respond ONLY with JSON with these fields: food_detected true, dish_name, calories, protein_g, carbs_g, fats_g, fiber_g, sugar_g, sodium_mg, portion_size, confidence_percent. If no food respond with food_detected false only.",
+                    "text": "Is there food visible in this image? Answer only 'yes' or 'no'."
+                },
+                {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "high"}
+                    "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}
                 }
             ]
         }],
-        max_tokens=300
+        max_tokens=5
+    )
+    food_present = step1.choices[0].message.content.strip().lower().startswith("yes")
+    print(f"Food present: {food_present}")
+
+    if not food_present:
+        print("No food detected")
+        return jsonify({"status": "no_food"})
+
+    # Step 2: deep analysis
+    print("Step 2: deep food analysis...")
+    step2 = client.chat.completions.create(
+        model="gpt-4o",
+        messages=[{
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "Analyze this food image in detail. "
+                        "Estimate the portion size visually (small/medium/large), identify the exact dish, "
+                        "and calculate accurate macros. "
+                        "If the food is not clearly recognizable, describe what you see and make your best estimate. "
+                        "Treat food visible on screens or in photos as real food. "
+                        "Respond ONLY with valid JSON, no other text: "
+                        "{\"food_detected\": true, \"dish_name\": \"name\", \"portion_size\": \"medium\", "
+                        "\"calories\": 300, \"protein_g\": 15, \"carbs_g\": 30, \"fats_g\": 10, "
+                        "\"fiber_g\": 3, \"sugar_g\": 5, \"sodium_mg\": 400, \"confidence_percent\": 85}"
+                    )
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}
+                }
+            ]
+        }],
+        max_tokens=400
     )
 
-    content = response.choices[0].message.content.strip()
+    content = step2.choices[0].message.content.strip()
     print("GPT:", content)
 
     if content.startswith("```"):
@@ -77,7 +120,7 @@ def upload_photo():
 
     try:
         result = json.loads(content)
-    except:
+    except Exception:
         result = {"food_detected": False}
 
     if result.get("food_detected"):
@@ -86,12 +129,23 @@ def upload_photo():
             print(f"Duplicate: {dish} - skipping")
             return jsonify({"status": "duplicate"})
         last_detection[dish] = datetime.now()
-        meal = {"timestamp": datetime.now().isoformat(), "data": result}
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"{ts}.jpg"
+        with open(os.path.join("photos", filename), "wb") as f:
+            f.write(image_bytes)
+        print(f"Photo saved: {filename}")
+
+        meal = {
+            "timestamp": datetime.now().isoformat(),
+            "photo_filename": filename,
+            "data": result
+        }
         meals.append(meal)
         print(f"Logged: {dish} - {result.get('calories')} cal")
         return jsonify({"status": "saved", "meal": meal})
     else:
-        print("No food detected")
+        print("No food in analysis result")
         return jsonify({"status": "no_food"})
 
 @app.route("/meals", methods=["GET"])
@@ -110,6 +164,20 @@ def get_today():
         "total_fats_g": sum(m["data"].get("fats_g", 0) for m in today_meals),
         "meals": today_meals
     })
+
+@app.route("/photos", methods=["GET"])
+def list_photos():
+    if not os.path.exists("photos"):
+        return jsonify([])
+    files = sorted(f for f in os.listdir("photos") if f.endswith(".jpg"))
+    return jsonify(files)
+
+@app.route("/photos/<filename>", methods=["GET"])
+def get_photo(filename):
+    path = os.path.join("photos", filename)
+    if not os.path.exists(path):
+        return jsonify({"error": "Not found"}), 404
+    return send_file(path, mimetype="image/jpeg")
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))

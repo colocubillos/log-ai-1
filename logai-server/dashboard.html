@@ -81,6 +81,17 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 .scard-unit{font-size:12px;color:#999;font-weight:400}
 .fab{position:fixed;bottom:24px;right:24px;background:#111;color:white;border:none;border-radius:50%;width:52px;height:52px;font-size:20px;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,0.15)}
 .reset-btn{background:none;border:none;color:#ccc;font-size:12px;cursor:pointer;margin-top:16px;text-decoration:underline;display:block;text-align:center}
+.meal-card{background:#fafafa;border-radius:16px;margin-bottom:10px;overflow:hidden}
+.meal-card-main{display:flex;align-items:center;gap:12px;padding:12px;cursor:pointer}
+.meal-thumb{width:72px;height:72px;border-radius:12px;object-fit:cover;flex-shrink:0;background:#eee}
+.meal-thumb-ph{width:72px;height:72px;border-radius:12px;background:#f0f0f0;display:flex;align-items:center;justify-content:center;font-size:26px;flex-shrink:0}
+.meal-info{flex:1;min-width:0}
+.meal-expand{display:none;padding:0 12px 12px}
+.meal-expand.open{display:block}
+.expand-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;padding-top:10px;border-top:1px solid #f0f0f0}
+.expand-item{text-align:center;background:white;border-radius:10px;padding:8px 4px}
+.expand-val{font-size:13px;font-weight:700}
+.expand-lbl{font-size:10px;color:#999;text-transform:uppercase;letter-spacing:0.3px;margin-top:2px}
 </style>
 </head>
 <body>
@@ -435,9 +446,11 @@ function setRing(id, val, total, circumference) {
   return Math.round(pct*100);
 }
 
+const BASE_URL = 'https://log-ai-1-production.up.railway.app';
+
 async function loadData() {
   try {
-    const res = await fetch('https://log-ai-1-production.up.railway.app/today');
+    const res = await fetch(`${BASE_URL}/today`);
     const data = await res.json();
     document.getElementById('d-cal').textContent = data.total_calories;
     document.getElementById('d-prot').textContent = data.total_protein_g+'g';
@@ -451,16 +464,45 @@ async function loadData() {
     document.getElementById('r-carb-pct').textContent = crp+'%';
     const fp = setRing('r-fat', data.total_fats_g, goals.fats, 138.2);
     document.getElementById('r-fat-pct').textContent = fp+'%';
-    const meals = document.getElementById('d-meals');
+    const mealsEl = document.getElementById('d-meals');
     if(!data.meals||!data.meals.length) {
-      meals.innerHTML='<div class="no-meals">No meals detected yet 🍽️</div>';
+      mealsEl.innerHTML='<div class="no-meals">No meals detected yet</div>';
     } else {
-      meals.innerHTML=[...data.meals].reverse().map(m=>{
+      mealsEl.innerHTML=[...data.meals].reverse().map((m,i)=>{
         const t=new Date(m.timestamp).toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
-        return `<div class="meal-row"><div><div class="meal-name">${m.data.dish_name}</div><div class="meal-time">${t}</div></div><div class="meal-badge">${m.data.calories} cal</div></div>`;
+        const d=m.data;
+        const thumb = m.photo_filename
+          ? `<img class="meal-thumb" src="${BASE_URL}/photos/${m.photo_filename}" alt="${d.dish_name}" loading="lazy">`
+          : `<div class="meal-thumb-ph">🍽️</div>`;
+        const portionTag = d.portion_size ? ` · ${d.portion_size}` : '';
+        return `<div class="meal-card">
+          <div class="meal-card-main" onclick="toggleExpand(${i})">
+            ${thumb}
+            <div class="meal-info">
+              <div class="meal-name">${d.dish_name}</div>
+              <div class="meal-time">${t}${portionTag}</div>
+            </div>
+            <div class="meal-badge">${d.calories} cal</div>
+          </div>
+          <div class="meal-expand" id="exp-${i}">
+            <div class="expand-grid">
+              <div class="expand-item"><div class="expand-val p-color">${d.protein_g||0}g</div><div class="expand-lbl">Protein</div></div>
+              <div class="expand-item"><div class="expand-val c-color">${d.carbs_g||0}g</div><div class="expand-lbl">Carbs</div></div>
+              <div class="expand-item"><div class="expand-val f-color">${d.fats_g||0}g</div><div class="expand-lbl">Fats</div></div>
+              <div class="expand-item"><div class="expand-val">${d.fiber_g||0}g</div><div class="expand-lbl">Fiber</div></div>
+              <div class="expand-item"><div class="expand-val">${d.sugar_g||0}g</div><div class="expand-lbl">Sugar</div></div>
+              <div class="expand-item"><div class="expand-val">${d.sodium_mg||0}mg</div><div class="expand-lbl">Sodium</div></div>
+            </div>
+          </div>
+        </div>`;
       }).join('');
     }
   } catch(e){console.error(e);}
+}
+
+function toggleExpand(i) {
+  const el = document.getElementById('exp-'+i);
+  if(el) el.classList.toggle('open');
 }
 
 function resetProfile() {
