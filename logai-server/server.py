@@ -3,8 +3,10 @@ import openai
 import base64
 import json
 import os
+import io
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from PIL import Image, ImageEnhance
 
 app = Flask(__name__)
 
@@ -101,7 +103,20 @@ def upload_photo():
     photo = request.files["photo"]
     image_bytes = photo.read()
     last_upload_bytes = image_bytes
-    image_data = base64.b64encode(image_bytes).decode("utf-8")
+
+    # Enhance image before sending to GPT: sharpen, boost contrast and brightness
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        img = ImageEnhance.Sharpness(img).enhance(2.5)
+        img = ImageEnhance.Contrast(img).enhance(1.5)
+        img = ImageEnhance.Brightness(img).enhance(1.3)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=90)
+        image_bytes_enhanced = buf.getvalue()
+    except Exception:
+        image_bytes_enhanced = image_bytes
+
+    image_data = base64.b64encode(image_bytes_enhanced).decode("utf-8")
     print(f"Photo received ({len(image_bytes)} bytes) - analyzing...")
 
     cleanup_old_photos()
@@ -115,17 +130,23 @@ def upload_photo():
                     {
                         "type": "text",
                         "text": (
-                            "You are a food recognition AI. Look at this image carefully.\n\n"
-                            "If there is ANY food, drink, snack, or meal visible — even if blurry, dark, partially visible, or in packaging — set food_detected to true and estimate the macros.\n\n"
-                            "If you see a brand name or packaging, use its exact nutritional data.\n\n"
-                            "Only set food_detected to false if there is absolutely no food or drink in the image.\n\n"
-                            "Respond ONLY with JSON:\n"
-                            "{\"food_detected\": true, \"dish_name\": \"name with brand if visible\", "
-                            "\"brand\": \"brand or null\", \"calories\": number, \"protein_g\": number, "
+                            "You are a precise food recognition and nutrition AI.\n\n"
+                            "TASK: Analyze this image and identify any food or drink present.\n\n"
+                            "BRAND DETECTION: Carefully read any text, logos, or packaging visible. "
+                            "If you can identify the brand, use its exact official nutritional information.\n\n"
+                            "ACCURACY RULES:\n"
+                            "- Only detect food/drink you are genuinely confident about (confidence >= 70%)\n"
+                            "- If you see packaging, read the brand name carefully before estimating macros\n"
+                            "- Estimate the exact portion visible, not a full serving if only part is shown\n"
+                            "- If the image is unclear but you can still identify the food type, proceed\n"
+                            "- Set food_detected to false ONLY if there is truly no food or drink visible\n\n"
+                            "Respond ONLY with valid JSON:\n"
+                            "{\"food_detected\": true, \"dish_name\": \"specific name, include brand if readable\", "
+                            "\"brand\": \"exact brand name or null\", \"calories\": number, \"protein_g\": number, "
                             "\"carbs_g\": number, \"fats_g\": number, \"fiber_g\": number, \"sugar_g\": number, "
-                            "\"sodium_mg\": number, \"water_ml\": number, \"portion_size\": \"description\", "
+                            "\"sodium_mg\": number, \"water_ml\": number, \"portion_size\": \"detailed description\", "
                             "\"portion_eaten_percent\": number, \"servings\": number, \"confidence_percent\": number, "
-                            "\"is_liquid\": false}\n"
+                            "\"is_liquid\": true or false}\n"
                             "or {\"food_detected\": false}"
                         )
                     },
@@ -152,7 +173,7 @@ def upload_photo():
     except Exception:
         result = {"food_detected": False}
 
-    if result.get("food_detected"):
+    if result.get("food_detected") and result.get("confidence_percent", 0) >= 70:
         dish = result.get("dish_name", "unknown")
         new_portion = result.get("portion_eaten_percent", 100)
         now = datetime.now(timezone.utc)

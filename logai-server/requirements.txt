@@ -1,3 +1,4 @@
 flask
 openai
 psycopg2-binary
+Pillow
