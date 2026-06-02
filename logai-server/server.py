@@ -63,7 +63,7 @@ def upload_photo():
             messages=[{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "Is there food visible in this image? Answer only 'yes' or 'no'."},
+                    {"type": "text", "text": "Is there any food, drink, snack, meal, or edible item visible in this image? Even if slightly blurry or dark, answer 'yes' if you can make out any food at all. Answer only 'yes' or 'no'."},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}}
                 ]
             }],

@@ -83,6 +83,13 @@ void connectWiFi() {
 }
 
 void sendPhoto() {
+  // Discard a few frames so the sensor adjusts exposure before capturing
+  for (int i = 0; i < 4; i++) {
+    camera_fb_t* dummy = esp_camera_fb_get();
+    if (dummy) esp_camera_fb_return(dummy);
+    delay(100);
+  }
+
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     Serial.println("Photo error");
