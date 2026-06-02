@@ -102,20 +102,18 @@ def upload_photo():
                     {
                         "type": "text",
                         "text": (
-                            "You are an expert nutritionist and food recognition AI with knowledge of all major food brands worldwide. Analyze this image carefully.\n\n"
-                            "STEP 1 - IDENTIFY: Look for any visible brand names, packaging, logos on food items. If you see a brand, use its exact nutritional information.\n\n"
-                            "STEP 2 - PORTION: Estimate the exact portion size visually. Consider: is it half eaten? A single serving? Multiple servings? A large plate?\n\n"
-                            "STEP 3 - LIQUIDS: Count ALL liquids including water, coffee, juice, soda. Estimate volume in ml.\n\n"
-                            "STEP 4 - CALCULATE: Based on brand data or visual estimation, calculate precise macros for the EXACT portion visible.\n\n"
+                            "You are a food recognition AI. Look at this image carefully.\n\n"
+                            "If there is ANY food, drink, snack, or meal visible — even if blurry, dark, partially visible, or in packaging — set food_detected to true and estimate the macros.\n\n"
+                            "If you see a brand name or packaging, use its exact nutritional data.\n\n"
+                            "Only set food_detected to false if there is absolutely no food or drink in the image.\n\n"
                             "Respond ONLY with JSON:\n"
-                            "If food or liquid detected:\n"
-                            "{\"food_detected\": true, \"dish_name\": \"specific name with brand if visible\", "
-                            "\"brand\": \"brand name or null\", \"calories\": number, \"protein_g\": number, "
+                            "{\"food_detected\": true, \"dish_name\": \"name with brand if visible\", "
+                            "\"brand\": \"brand or null\", \"calories\": number, \"protein_g\": number, "
                             "\"carbs_g\": number, \"fats_g\": number, \"fiber_g\": number, \"sugar_g\": number, "
-                            "\"sodium_mg\": number, \"water_ml\": number, \"portion_size\": \"detailed description\", "
+                            "\"sodium_mg\": number, \"water_ml\": number, \"portion_size\": \"description\", "
                             "\"portion_eaten_percent\": number, \"servings\": number, \"confidence_percent\": number, "
-                            "\"is_liquid\": true or false}\n"
-                            "If nothing detected: {\"food_detected\": false}"
+                            "\"is_liquid\": false}\n"
+                            "or {\"food_detected\": false}"
                         )
                     },
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}}
