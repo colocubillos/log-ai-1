@@ -51,6 +51,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 .dash-logo{font-size:20px;font-weight:800;letter-spacing:-0.5px}
 .dash-logo span{color:#00c46a}
 .dash-date{font-size:13px;color:#999}
+.login-btn{background:none;border:1.5px solid #e0e0e0;border-radius:10px;padding:6px 14px;font-size:13px;font-weight:600;color:#999;cursor:pointer}
+.login-btn:hover{border-color:#bbb;color:#666}
 .card{background:white;border-radius:24px;padding:28px;margin-bottom:14px}
 .card-title{font-size:12px;font-weight:600;color:#999;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:16px}
 .cal-row{display:flex;justify-content:space-between;align-items:center}
@@ -67,13 +69,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 .macro-val{font-size:14px;font-weight:700}
 .macro-name{font-size:10px;color:#999;text-transform:uppercase;letter-spacing:0.5px;margin-top:2px}
 .macro-of{font-size:10px;color:#ccc;margin-top:1px}
-.p-color{color:#ff6b6b}.c-color{color:#fbbf24}.f-color{color:#6bcb77}
-.meal-row{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid #f5f5f5}
-.meal-row:last-child{border-bottom:none}
-.meal-name{font-size:15px;font-weight:600;text-transform:capitalize}
-.meal-time{font-size:12px;color:#999;margin-top:2px}
-.meal-badge{background:#f5f5f5;border-radius:10px;padding:6px 12px;font-size:13px;font-weight:700}
-.no-meals{text-align:center;color:#ccc;padding:20px;font-size:14px}
+.p-color{color:#ff6b6b}.c-color{color:#fbbf24}.f-color{color:#6bcb77}.w-color{color:#38bdf8}
+/* WATER CARD */
+.water-num{font-size:52px;font-weight:800;letter-spacing:-2px;line-height:1;color:#38bdf8}
+/* STATS GRID */
 .stats2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .scard{background:white;border-radius:18px;padding:18px}
 .scard-label{font-size:11px;color:#999;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:4px}
@@ -81,9 +80,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 .scard-unit{font-size:12px;color:#999;font-weight:400}
 .fab{position:fixed;bottom:24px;right:24px;background:#111;color:white;border:none;border-radius:50%;width:52px;height:52px;font-size:20px;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,0.15)}
 .reset-btn{background:none;border:none;color:#ccc;font-size:12px;cursor:pointer;margin-top:16px;text-decoration:underline;display:block;text-align:center}
+/* MEAL CARDS */
 .meal-card{background:#fafafa;border-radius:16px;margin-bottom:10px;overflow:hidden}
+.meal-card.is-liquid{background:#f0f9ff}
 .meal-card-main{display:flex;align-items:center;gap:12px;padding:12px;cursor:pointer}
-.meal-thumb{width:72px;height:72px;border-radius:12px;object-fit:cover;flex-shrink:0;background:#eee}
+.meal-thumb{width:72px;height:72px;border-radius:12px;object-fit:cover;flex-shrink:0;background:#eee;cursor:zoom-in}
 .meal-thumb-ph{width:72px;height:72px;border-radius:12px;background:#f0f0f0;display:flex;align-items:center;justify-content:center;font-size:26px;flex-shrink:0}
 .meal-info{flex:1;min-width:0}
 .meal-expand{display:none;padding:0 12px 12px}
@@ -92,6 +93,16 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 .expand-item{text-align:center;background:white;border-radius:10px;padding:8px 4px}
 .expand-val{font-size:13px;font-weight:700}
 .expand-lbl{font-size:10px;color:#999;text-transform:uppercase;letter-spacing:0.3px;margin-top:2px}
+.section-label{font-size:11px;font-weight:600;color:#aaa;text-transform:uppercase;letter-spacing:0.5px;margin:12px 0 8px}
+.section-label:first-child{margin-top:0}
+.liquid-tag{display:inline-block;background:#e0f2fe;color:#0284c7;font-size:10px;font-weight:700;border-radius:6px;padding:2px 6px;margin-left:6px;vertical-align:middle}
+.no-meals{text-align:center;color:#ccc;padding:20px;font-size:14px}
+.del-btn{background:none;border:none;color:#ccc;font-size:18px;cursor:pointer;padding:4px 8px;border-radius:8px;flex-shrink:0;line-height:1}
+.del-btn:hover{background:#fee2e2;color:#ef4444}
+/* FULLSCREEN PHOTO MODAL */
+#photo-modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.92);z-index:1000;align-items:center;justify-content:center;cursor:zoom-out}
+#photo-modal.open{display:flex}
+#photo-modal img{max-width:92vw;max-height:92vh;border-radius:16px;object-fit:contain}
 </style>
 </head>
 <body>
@@ -194,9 +205,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 <div class="dash">
   <div class="dash-header">
     <div class="dash-logo">log<span>.ai</span></div>
-    <div class="dash-date" id="dash-date"></div>
+    <div style="display:flex;align-items:center;gap:10px">
+      <div class="dash-date" id="dash-date"></div>
+      <button class="login-btn" onclick="alert('Login coming soon')">Login</button>
+    </div>
   </div>
 
+  <!-- Calories card -->
   <div class="card">
     <div class="card-title">Calories today</div>
     <div class="cal-row">
@@ -252,6 +267,25 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
     </div>
   </div>
 
+  <!-- Hydration card -->
+  <div class="card">
+    <div class="card-title">Hydration today</div>
+    <div class="cal-row">
+      <div>
+        <div class="water-num" id="d-water">0</div>
+        <div class="cal-sub">of 2000 ml goal</div>
+      </div>
+      <div class="ring-wrap">
+        <svg width="90" height="90" viewBox="0 0 90 90">
+          <circle cx="45" cy="45" r="38" fill="none" stroke="#e0f2fe" stroke-width="9"/>
+          <circle id="r-water" cx="45" cy="45" r="38" fill="none" stroke="#38bdf8" stroke-width="9" stroke-linecap="round" stroke-dasharray="238.8" stroke-dashoffset="238.8"/>
+        </svg>
+        <div class="ring-pct w-color" id="r-water-pct">0%</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Goals grid -->
   <div class="stats2" style="margin-bottom:14px">
     <div class="scard"><div class="scard-label">Daily goal</div><div class="scard-val" id="s-cal">0<span class="scard-unit"> kcal</span></div></div>
     <div class="scard"><div class="scard-label">Protein goal</div><div class="scard-val" id="s-prot">0<span class="scard-unit"> g</span></div></div>
@@ -259,13 +293,20 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
     <div class="scard"><div class="scard-label">Fats goal</div><div class="scard-val" id="s-fat">0<span class="scard-unit"> g</span></div></div>
   </div>
 
+  <!-- Meals card -->
   <div class="card">
     <div class="card-title">Today's meals</div>
-    <div id="d-meals"><div class="no-meals">No meals detected yet 🍽️</div></div>
+    <div id="d-meals"><div class="no-meals">No meals detected yet</div></div>
   </div>
+
   <button class="reset-btn" onclick="resetProfile()">Reset profile</button>
 </div>
 <button class="fab" onclick="loadData()">↻</button>
+</div>
+
+<!-- Fullscreen photo modal -->
+<div id="photo-modal" onclick="closePhoto()">
+  <img id="photo-modal-img" src="" alt="">
 </div>
 
 <script>
@@ -273,7 +314,6 @@ let profile={}, goals={};
 let weightUnit='lbs', heightUnit='ft';
 let selFt=5, selIn=8;
 
-// Drum picker setup
 function buildDrum(id, items, selected) {
   const di = document.getElementById(id);
   di.innerHTML = '';
@@ -289,10 +329,8 @@ function buildDrum(id, items, selected) {
 function scrollDrumTo(drumId, diId, val, items) {
   const idx = items.indexOf(val);
   if(idx < 0) return;
-  const drum = document.getElementById(drumId);
   const di = document.getElementById(diId);
-  const offset = idx * 40;
-  di.style.transform = `translateY(${-offset}px)`;
+  di.style.transform = `translateY(${-idx * 40}px)`;
   updateDrumCenter(diId, val);
 }
 
@@ -323,36 +361,25 @@ function setupDrumDrag(drumId, diId, items, onSelect) {
   }
 
   drum.addEventListener('mousedown', e=>{
-    startY = e.clientY;
-    startOffset = getOffset();
-    drum.style.cursor='grabbing';
+    startY = e.clientY; startOffset = getOffset(); drum.style.cursor='grabbing';
   });
   document.addEventListener('mousemove', e=>{
     if(drum.style.cursor!=='grabbing') return;
-    const dy = e.clientY - startY;
-    let newOffset = startOffset + dy;
-    newOffset = Math.max(-(items.length-1)*40, Math.min(0, newOffset));
+    let newOffset = Math.max(-(items.length-1)*40, Math.min(0, startOffset + e.clientY - startY));
     di.style.transform = `translateY(${newOffset}px)`;
     const idx = Math.round(-newOffset/40);
     if(idx !== currentIdx && idx >= 0 && idx < items.length) {
-      currentIdx = idx;
-      onSelect(items[idx]);
-      updateDrumCenter(diId, items[idx]);
+      currentIdx = idx; onSelect(items[idx]); updateDrumCenter(diId, items[idx]);
     }
   });
   document.addEventListener('mouseup', ()=>{ drum.style.cursor='grab'; });
-
   drum.addEventListener('touchstart', e=>{ startY=e.touches[0].clientY; startOffset=getOffset(); },{passive:true});
   drum.addEventListener('touchmove', e=>{
-    const dy = e.touches[0].clientY - startY;
-    let newOffset = startOffset + dy;
-    newOffset = Math.max(-(items.length-1)*40, Math.min(0, newOffset));
+    let newOffset = Math.max(-(items.length-1)*40, Math.min(0, startOffset + e.touches[0].clientY - startY));
     di.style.transform = `translateY(${newOffset}px)`;
     const idx = Math.round(-newOffset/40);
     if(idx !== currentIdx && idx >= 0 && idx < items.length) {
-      currentIdx = idx;
-      onSelect(items[idx]);
-      updateDrumCenter(diId, items[idx]);
+      currentIdx = idx; onSelect(items[idx]); updateDrumCenter(diId, items[idx]);
     }
   },{passive:true});
 }
@@ -384,11 +411,9 @@ function go(n) {
     profile.weight_kg = weightUnit==='lbs' ? w*0.453592 : w;
   }
   if(n===2) {
-    if(heightUnit==='ft') {
-      profile.height_cm = selFt*30.48 + selIn*2.54;
-    } else {
-      profile.height_cm = parseFloat(document.getElementById('inp-cm').value)||170;
-    }
+    profile.height_cm = heightUnit==='ft'
+      ? selFt*30.48 + selIn*2.54
+      : parseFloat(document.getElementById('inp-cm').value)||170;
   }
   document.querySelectorAll('.step').forEach(s=>s.classList.remove('active'));
   document.getElementById('s'+n).classList.add('active');
@@ -396,17 +421,12 @@ function go(n) {
 }
 
 function calcGoals() {
-  const w = profile.weight_kg;
-  const h = profile.height_cm;
-  const age = profile.age;
-  const sex = profile.sex||'female';
-  let bmr = sex==='female'
-    ? 10*w + 6.25*h - 5*age - 161
-    : 10*w + 6.25*h - 5*age + 5;
+  const {weight_kg:w, height_cm:h, age, sex='female', activity, goal} = profile;
+  let bmr = sex==='female' ? 10*w+6.25*h-5*age-161 : 10*w+6.25*h-5*age+5;
   const mult = {sedentary:1.2,light:1.375,moderate:1.55,very:1.725};
-  let tdee = bmr * (mult[profile.activity]||1.375);
-  if(profile.goal==='lose') tdee -= 500;
-  if(profile.goal==='gain') tdee += 300;
+  let tdee = bmr * (mult[activity]||1.375);
+  if(goal==='lose') tdee -= 500;
+  if(goal==='gain') tdee += 300;
   const cal = Math.round(tdee);
   const protein = Math.round(w * 2.0);
   const fats = Math.round(cal*0.25/9);
@@ -448,14 +468,66 @@ function setRing(id, val, total, circumference) {
 
 const BASE_URL = 'https://log-ai-1-production.up.railway.app';
 
+function openPhoto(url) {
+  document.getElementById('photo-modal-img').src = url;
+  document.getElementById('photo-modal').classList.add('open');
+}
+
+function closePhoto() {
+  document.getElementById('photo-modal').classList.remove('open');
+}
+
+function renderMealCard(m, idx) {
+  const t = new Date(m.timestamp).toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
+  const d = m.data;
+  const isLiquid = !!d.is_liquid || (d.water_ml > 0 && !d.protein_g && !d.carbs_g && !d.fats_g);
+  const photoUrl = m.photo_filename ? `${BASE_URL}/photos/${m.photo_filename}` : null;
+  const thumb = photoUrl
+    ? `<img class="meal-thumb" src="${photoUrl}" alt="${d.dish_name}" loading="lazy" onclick="event.stopPropagation();openPhoto('${photoUrl}')">`
+    : `<div class="meal-thumb-ph">${isLiquid ? '💧' : '🍽️'}</div>`;
+  const liquidTag = isLiquid ? `<span class="liquid-tag">liquid</span>` : '';
+  const portionTag = d.portion_size ? ` · ${d.portion_size}` : '';
+  const expandContent = isLiquid
+    ? `<div class="expand-grid">
+        <div class="expand-item"><div class="expand-val w-color">${d.water_ml||0}ml</div><div class="expand-lbl">Volume</div></div>
+        <div class="expand-item"><div class="expand-val">${d.calories||0}</div><div class="expand-lbl">Calories</div></div>
+        <div class="expand-item"><div class="expand-val">${d.sugar_g||0}g</div><div class="expand-lbl">Sugar</div></div>
+        ${d.brand ? `<div class="expand-item" style="grid-column:1/-1"><div class="expand-val" style="font-size:12px">${d.brand}</div><div class="expand-lbl">Brand</div></div>` : ''}
+      </div>`
+    : `<div class="expand-grid">
+        <div class="expand-item"><div class="expand-val p-color">${d.protein_g||0}g</div><div class="expand-lbl">Protein</div></div>
+        <div class="expand-item"><div class="expand-val c-color">${d.carbs_g||0}g</div><div class="expand-lbl">Carbs</div></div>
+        <div class="expand-item"><div class="expand-val f-color">${d.fats_g||0}g</div><div class="expand-lbl">Fats</div></div>
+        <div class="expand-item"><div class="expand-val">${d.fiber_g||0}g</div><div class="expand-lbl">Fiber</div></div>
+        <div class="expand-item"><div class="expand-val">${d.sugar_g||0}g</div><div class="expand-lbl">Sugar</div></div>
+        <div class="expand-item"><div class="expand-val">${d.sodium_mg||0}mg</div><div class="expand-lbl">Sodium</div></div>
+        ${d.brand ? `<div class="expand-item" style="grid-column:1/-1"><div class="expand-val" style="font-size:12px">${d.brand}</div><div class="expand-lbl">Brand</div></div>` : ''}
+      </div>`;
+  const ts = m.timestamp;
+  return `<div class="meal-card${isLiquid?' is-liquid':''}">
+    <div class="meal-card-main" onclick="toggleExpand(${idx})">
+      ${thumb}
+      <div class="meal-info">
+        <div class="meal-name">${d.dish_name}${liquidTag}</div>
+        <div class="meal-time">${t}${portionTag}</div>
+      </div>
+      <div class="meal-badge">${d.calories} cal</div>
+      <button class="del-btn" onclick="event.stopPropagation();deleteMeal('${ts}')" title="Delete">×</button>
+    </div>
+    <div class="meal-expand" id="exp-${idx}">${expandContent}</div>
+  </div>`;
+}
+
 async function loadData() {
   try {
     const res = await fetch(`${BASE_URL}/today`);
     const data = await res.json();
+
     document.getElementById('d-cal').textContent = data.total_calories;
     document.getElementById('d-prot').textContent = data.total_protein_g+'g';
     document.getElementById('d-carb').textContent = data.total_carbs_g+'g';
     document.getElementById('d-fat').textContent = data.total_fats_g+'g';
+
     const cp = setRing('r-cal', data.total_calories, goals.calories, 238.8);
     document.getElementById('r-cal-pct').textContent = cp+'%';
     const pp = setRing('r-prot', data.total_protein_g, goals.protein, 138.2);
@@ -464,45 +536,49 @@ async function loadData() {
     document.getElementById('r-carb-pct').textContent = crp+'%';
     const fp = setRing('r-fat', data.total_fats_g, goals.fats, 138.2);
     document.getElementById('r-fat-pct').textContent = fp+'%';
+
+    const waterMl = data.total_water_ml || 0;
+    document.getElementById('d-water').textContent = waterMl;
+    const wp = setRing('r-water', waterMl, 2000, 238.8);
+    document.getElementById('r-water-pct').textContent = wp+'%';
+
     const mealsEl = document.getElementById('d-meals');
-    if(!data.meals||!data.meals.length) {
-      mealsEl.innerHTML='<div class="no-meals">No meals detected yet</div>';
-    } else {
-      mealsEl.innerHTML=[...data.meals].reverse().map((m,i)=>{
-        const t=new Date(m.timestamp).toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
-        const d=m.data;
-        const thumb = m.photo_filename
-          ? `<img class="meal-thumb" src="${BASE_URL}/photos/${m.photo_filename}" alt="${d.dish_name}" loading="lazy">`
-          : `<div class="meal-thumb-ph">🍽️</div>`;
-        const portionTag = d.portion_size ? ` · ${d.portion_size}` : '';
-        return `<div class="meal-card">
-          <div class="meal-card-main" onclick="toggleExpand(${i})">
-            ${thumb}
-            <div class="meal-info">
-              <div class="meal-name">${d.dish_name}</div>
-              <div class="meal-time">${t}${portionTag}</div>
-            </div>
-            <div class="meal-badge">${d.calories} cal</div>
-          </div>
-          <div class="meal-expand" id="exp-${i}">
-            <div class="expand-grid">
-              <div class="expand-item"><div class="expand-val p-color">${d.protein_g||0}g</div><div class="expand-lbl">Protein</div></div>
-              <div class="expand-item"><div class="expand-val c-color">${d.carbs_g||0}g</div><div class="expand-lbl">Carbs</div></div>
-              <div class="expand-item"><div class="expand-val f-color">${d.fats_g||0}g</div><div class="expand-lbl">Fats</div></div>
-              <div class="expand-item"><div class="expand-val">${d.fiber_g||0}g</div><div class="expand-lbl">Fiber</div></div>
-              <div class="expand-item"><div class="expand-val">${d.sugar_g||0}g</div><div class="expand-lbl">Sugar</div></div>
-              <div class="expand-item"><div class="expand-val">${d.sodium_mg||0}mg</div><div class="expand-lbl">Sodium</div></div>
-            </div>
-          </div>
-        </div>`;
-      }).join('');
+    if(!data.meals || !data.meals.length) {
+      mealsEl.innerHTML = '<div class="no-meals">No meals detected yet</div>';
+      return;
     }
-  } catch(e){console.error(e);}
+
+    const reversed = [...data.meals].reverse();
+    const food = reversed.filter((m,i) => !m.data.is_liquid && !(m.data.water_ml > 0 && !m.data.protein_g && !m.data.carbs_g));
+    const liquids = reversed.filter((m,i) => !!m.data.is_liquid || (m.data.water_ml > 0 && !m.data.protein_g && !m.data.carbs_g));
+
+    let html = '';
+    if(food.length) {
+      html += `<div class="section-label">Food</div>`;
+      html += food.map((m, i) => renderMealCard(m, reversed.indexOf(m))).join('');
+    }
+    if(liquids.length) {
+      html += `<div class="section-label">Liquids</div>`;
+      html += liquids.map((m, i) => renderMealCard(m, reversed.indexOf(m))).join('');
+    }
+    mealsEl.innerHTML = html;
+  } catch(e){ console.error(e); }
 }
 
 function toggleExpand(i) {
   const el = document.getElementById('exp-'+i);
   if(el) el.classList.toggle('open');
+}
+
+async function deleteMeal(timestamp) {
+  try {
+    await fetch(`${BASE_URL}/meals/delete`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({timestamp})
+    });
+    loadData();
+  } catch(e){ console.error(e); }
 }
 
 function resetProfile() {

@@ -269,6 +269,28 @@ def upload_photo():
 def get_meals():
     return jsonify(meals)
 
+@app.route("/meals/delete", methods=["POST"])
+def delete_meal():
+    ts = request.json.get("timestamp") if request.json else None
+    if not ts:
+        return jsonify({"error": "timestamp required"}), 400
+    before = len(meals)
+    idx = next((i for i, m in enumerate(meals) if m["timestamp"] == ts), None)
+    if idx is None:
+        return jsonify({"error": "not found"}), 404
+    dish = meals[idx]["data"].get("dish_name")
+    meals.pop(idx)
+    # Rebuild last_detection indices after removal
+    if dish and dish in last_detection:
+        del last_detection[dish]
+    for i, m in enumerate(meals):
+        d = m["data"].get("dish_name")
+        if d and d in last_detection:
+            last_detection[d]["meal_index"] = i
+    save_meals()
+    print(f"Deleted meal at index {idx} (was {before} meals, now {len(meals)})")
+    return jsonify({"status": "deleted"})
+
 @app.route("/today", methods=["GET"])
 def get_today():
     today = datetime.now(timezone.utc).date().isoformat()
