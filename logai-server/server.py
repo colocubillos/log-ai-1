@@ -269,6 +269,34 @@ def upload_photo():
 def get_meals():
     return jsonify(meals)
 
+@app.route("/meals/add", methods=["POST"])
+def add_meal_manual():
+    data = request.json or {}
+    meal = {
+        "timestamp": utcnow_iso(),
+        "photo_filename": None,
+        "data": {
+            "food_detected": True,
+            "dish_name": data.get("dish_name", "manual entry"),
+            "brand": data.get("brand", None),
+            "calories": data.get("calories", 0),
+            "protein_g": data.get("protein_g", 0),
+            "carbs_g": data.get("carbs_g", 0),
+            "fats_g": data.get("fats_g", 0),
+            "fiber_g": data.get("fiber_g", 0),
+            "sugar_g": data.get("sugar_g", 0),
+            "sodium_mg": data.get("sodium_mg", 0),
+            "water_ml": data.get("water_ml", 0),
+            "portion_size": data.get("portion_size", "manual"),
+            "portion_eaten_percent": 100,
+            "is_liquid": data.get("is_liquid", False),
+            "confidence_percent": 100
+        }
+    }
+    meals.append(meal)
+    save_meals()
+    return jsonify({"status": "added", "meal": meal})
+
 @app.route("/meals/delete", methods=["POST"])
 def delete_meal():
     ts = request.json.get("timestamp") if request.json else None
