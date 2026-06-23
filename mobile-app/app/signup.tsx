@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { KeyboardAvoidingView, Platform, StyleSheet, Text, TextInput } from 'react-native';
+import { KeyboardAvoidingView, Platform, StyleSheet, Text, TextInput, TouchableOpacity } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { PrimaryButton } from '../components/PrimaryButton';
@@ -63,6 +63,10 @@ export default function Signup() {
           disabled={!email.trim() || password.length < 6}
           style={{ marginTop: 20 }}
         />
+
+        <TouchableOpacity style={styles.linkWrap} onPress={() => router.push('/login')}>
+          <Text style={styles.linkText}>Already have an account? Log in</Text>
+        </TouchableOpacity>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -102,5 +106,14 @@ const styles = StyleSheet.create({
     color: COLORS.danger,
     marginTop: 12,
     fontSize: 14,
+  },
+  linkWrap: {
+    marginTop: 20,
+    alignItems: 'center',
+  },
+  linkText: {
+    color: COLORS.accent,
+    fontSize: 14,
+    fontWeight: '600',
   },
 });

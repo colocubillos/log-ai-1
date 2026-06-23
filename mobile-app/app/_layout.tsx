@@ -21,8 +21,12 @@ function RootNavigation() {
     if (!hasOnboarded) {
       if (current !== 'onboarding') router.replace('/onboarding');
     } else if (!token) {
-      const target = hasRegisteredBefore ? 'login' : 'signup';
-      if (current !== target) router.replace(`/${target}` as never);
+      // Once onboarded, the user can freely move between login and signup
+      // (e.g. via "create an account" / "log in instead" links) — only force
+      // a default landing screen if they're not on either already.
+      if (current !== 'login' && current !== 'signup') {
+        router.replace(hasRegisteredBefore ? '/login' : '/signup');
+      }
     } else if (unauthScreens.includes(current as string)) {
       router.replace('/(tabs)');
     }
