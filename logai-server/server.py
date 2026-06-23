@@ -1,8 +1,10 @@
 from flask import Flask, request, jsonify, send_file, Response
 import openai
 import base64
+import bcrypt
 import json
 import os
+import secrets
 import io
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -13,20 +15,41 @@ app = Flask(__name__)
 @app.after_request
 def add_cors(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     return response
 
 client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
 DATA_FILE = Path(os.environ.get("DATA_FILE", "/tmp/logai_meals.json"))
+USERS_FILE = Path(os.environ.get("USERS_FILE", "/tmp/logai_users.json"))
 
+# Global (necklace-without-app / backwards compatible) state
 meals = []
 photo_store = {}   # filename -> (bytes, datetime)
 last_detection = {}  # dish_name -> {"timestamp": dt, "portion_eaten_percent": n, "meal_index": i}
 last_upload_bytes = None
 
+# Per-user state, keyed by email. Meals persist inside users.json; photos and
+# dedup state are in-memory only (mirrors how the global photo_store already behaves).
+users = {}
+photos_by_user = {}          # email -> {filename: (bytes, datetime)}
+last_detection_by_user = {}  # email -> {dish_name -> {...}}
+battery_levels = {}          # email -> level
+last_battery_level = None
+
 DUPLICATE_WINDOW_MINUTES = 20
 PORTION_INCREASE_THRESHOLD = 15  # percent
+
+ACTIVITY_MULTIPLIERS = {
+    "sedentary": 1.2,
+    "light": 1.375,
+    "moderate": 1.55,
+    "active": 1.725,
+    "very_active": 1.9,
+}
+
+REGISTER_FIELDS = ["email", "password", "name", "age", "weight_kg", "height_cm", "sex", "activity_level", "goal"]
+
 
 def load_meals():
     if not DATA_FILE.exists():
@@ -56,14 +79,29 @@ def save_meals():
     except Exception as e:
         print(f"Could not save meals: {e}")
 
+def load_users():
+    if not USERS_FILE.exists():
+        return
+    try:
+        users.update(json.loads(USERS_FILE.read_text()))
+        print(f"Loaded {len(users)} users from {USERS_FILE}")
+    except Exception as e:
+        print(f"Could not load users: {e}")
+
+def save_users():
+    try:
+        USERS_FILE.write_text(json.dumps(users))
+    except Exception as e:
+        print(f"Could not save users: {e}")
+
 def clean_dish_name(name):
     return "".join(c if c.isalnum() or c in (' ', '-', '_') else '' for c in name).strip().replace(' ', '_')[:40]
 
-def cleanup_old_photos():
+def cleanup_old_photos(store):
     cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
-    stale = [f for f, (_, ts) in photo_store.items() if ts < cutoff]
+    stale = [f for f, (_, ts) in store.items() if ts < cutoff]
     for f in stale:
-        del photo_store[f]
+        del store[f]
 
 def utcnow_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -82,6 +120,86 @@ def enhance_image(image_bytes):
 
 def log_tokens(step, usage):
     print(f"[tokens] {step}: prompt={usage.prompt_tokens} completion={usage.completion_tokens} total={usage.total_tokens}")
+
+def calculate_goals(sex, weight_kg, height_cm, age, activity_level, goal):
+    """Mifflin-St Jeor BMR -> TDEE -> goal-adjusted calorie & macro targets."""
+    if sex == "male":
+        bmr = 10 * weight_kg + 6.25 * height_cm - 5 * age + 5
+    else:
+        bmr = 10 * weight_kg + 6.25 * height_cm - 5 * age - 161
+
+    tdee = bmr * ACTIVITY_MULTIPLIERS.get(activity_level, 1.2)
+
+    if goal == "lose_weight":
+        calorie_goal = tdee - 500
+        protein_per_kg = 2.0
+    elif goal == "gain_muscle":
+        calorie_goal = tdee + 300
+        protein_per_kg = 2.2
+    else:  # maintain / improve_health
+        calorie_goal = tdee
+        protein_per_kg = 1.6
+
+    calorie_goal = max(calorie_goal, 1200)
+    protein_g = weight_kg * protein_per_kg
+    fats_g = (calorie_goal * 0.25) / 9
+    carbs_g = max((calorie_goal - protein_g * 4 - fats_g * 9) / 4, 0)
+
+    return {
+        "bmr": round(bmr),
+        "tdee": round(tdee),
+        "calorie_goal": round(calorie_goal),
+        "protein_goal_g": round(protein_g),
+        "carbs_goal_g": round(carbs_g),
+        "fats_goal_g": round(fats_g),
+    }
+
+def public_user(user):
+    return {k: v for k, v in user.items() if k not in ("password_hash", "token", "meals")}
+
+def get_auth_token():
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return auth.strip() or None
+
+def find_user_by_token(token):
+    for u in users.values():
+        if u.get("token") and u["token"] == token:
+            return u
+    return None
+
+def build_last_detection(meals_list):
+    ld = {}
+    for i, m in enumerate(meals_list):
+        dish = m["data"].get("dish_name")
+        if dish:
+            try:
+                ts = datetime.fromisoformat(m["timestamp"].replace("Z", "+00:00"))
+            except Exception:
+                ts = datetime.now(timezone.utc)
+            ld[dish] = {
+                "timestamp": ts,
+                "portion_eaten_percent": m["data"].get("portion_eaten_percent", 100),
+                "meal_index": i
+            }
+    return ld
+
+def get_scope():
+    """Resolve (meals_list, photo_store, last_detection, save_fn, user) for the current request.
+
+    Authenticated requests get their own user's data. No/invalid token falls back to
+    the global store so the necklace keeps working without the app (backwards compatible).
+    """
+    token = get_auth_token()
+    user = find_user_by_token(token) if token else None
+    if user is not None:
+        email = user["email"]
+        if email not in last_detection_by_user:
+            last_detection_by_user[email] = build_last_detection(user["meals"])
+        photo_store_scope = photos_by_user.setdefault(email, {})
+        return user["meals"], photo_store_scope, last_detection_by_user[email], save_users, user
+    return meals, photo_store, last_detection, save_meals, None
 
 @app.route("/")
 def dashboard():
@@ -103,18 +221,118 @@ def check_capture():
         return jsonify({"capture": True})
     return jsonify({"capture": False})
 
+@app.route("/register", methods=["POST"])
+def register():
+    data = request.json or {}
+    missing = [f for f in REGISTER_FIELDS if data.get(f) is None or data.get(f) == ""]
+    if missing:
+        return jsonify({"error": f"Missing fields: {', '.join(missing)}"}), 400
+
+    email = data["email"].strip().lower()
+    if email in users:
+        return jsonify({"error": "Email already registered"}), 409
+
+    try:
+        age = int(data["age"])
+        weight_kg = float(data["weight_kg"])
+        height_cm = float(data["height_cm"])
+    except (TypeError, ValueError):
+        return jsonify({"error": "age, weight_kg, and height_cm must be numbers"}), 400
+
+    sex = data["sex"]
+    activity_level = data["activity_level"]
+    goal = data["goal"]
+    goals = calculate_goals(sex, weight_kg, height_cm, age, activity_level, goal)
+    token = secrets.token_urlsafe(32)
+
+    users[email] = {
+        "email": email,
+        "password_hash": bcrypt.hashpw(data["password"].encode("utf-8"), bcrypt.gensalt()).decode("utf-8"),
+        "name": data["name"],
+        "age": age,
+        "weight_kg": weight_kg,
+        "height_cm": height_cm,
+        "sex": sex,
+        "activity_level": activity_level,
+        "goal": goal,
+        **goals,
+        "token": token,
+        "meals": [],
+        "created_at": utcnow_iso(),
+    }
+    save_users()
+    print(f"Registered user: {email}")
+    return jsonify({"token": token, "user": public_user(users[email])})
+
+@app.route("/login", methods=["POST"])
+def login():
+    data = request.json or {}
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+    user = users.get(email)
+    if not user or not bcrypt.checkpw(password.encode("utf-8"), user["password_hash"].encode("utf-8")):
+        return jsonify({"error": "Invalid email or password"}), 401
+
+    token = secrets.token_urlsafe(32)
+    user["token"] = token
+    save_users()
+    print(f"Login: {email}")
+    return jsonify({"token": token, "user": public_user(user)})
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    token = get_auth_token()
+    user = find_user_by_token(token) if token else None
+    if user:
+        user["token"] = None
+        save_users()
+    return jsonify({"status": "logged_out"})
+
+@app.route("/profile", methods=["POST"])
+def update_profile():
+    token = get_auth_token()
+    user = find_user_by_token(token) if token else None
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.json or {}
+    try:
+        if "name" in data:
+            user["name"] = data["name"]
+        if "age" in data:
+            user["age"] = int(data["age"])
+        if "weight_kg" in data:
+            user["weight_kg"] = float(data["weight_kg"])
+        if "height_cm" in data:
+            user["height_cm"] = float(data["height_cm"])
+        if "sex" in data:
+            user["sex"] = data["sex"]
+        if "activity_level" in data:
+            user["activity_level"] = data["activity_level"]
+        if "goal" in data:
+            user["goal"] = data["goal"]
+    except (TypeError, ValueError):
+        return jsonify({"error": "age, weight_kg, and height_cm must be numbers"}), 400
+
+    goals = calculate_goals(user["sex"], user["weight_kg"], user["height_cm"], user["age"], user["activity_level"], user["goal"])
+    user.update(goals)
+    save_users()
+    return jsonify({"user": public_user(user)})
+
 @app.route("/upload", methods=["POST"])
 def upload_photo():
     if "photo" not in request.files:
         return jsonify({"error": "No photo"}), 400
 
+    meals_list, photo_store_scope, last_det, save_fn, user = get_scope()
+
     global last_upload_bytes
     photo = request.files["photo"]
     image_bytes = photo.read()
     last_upload_bytes = image_bytes
-    print(f"Photo received ({len(image_bytes)} bytes)")
+    print(f"Photo received ({len(image_bytes)} bytes)" + (f" for {user['email']}" if user else ""))
 
-    cleanup_old_photos()
+    cleanup_old_photos(photo_store_scope)
     enhanced = enhance_image(image_bytes)
     image_data = base64.b64encode(enhanced).decode("utf-8")
 
@@ -226,8 +444,8 @@ def upload_photo():
     now = datetime.now(timezone.utc)
     window = timedelta(minutes=DUPLICATE_WINDOW_MINUTES)
 
-    if dish in last_detection:
-        prev = last_detection[dish]
+    if dish in last_det:
+        prev = last_det[dish]
         age = now - prev["timestamp"]
         if age < window:
             prev_portion = prev.get("portion_eaten_percent", 0)
@@ -235,42 +453,44 @@ def upload_photo():
             if portion_increase >= PORTION_INCREASE_THRESHOLD:
                 # Significant portion increase — update in place proportionally
                 idx = prev["meal_index"]
-                if 0 <= idx < len(meals):
-                    old_cal = meals[idx]["data"].get("calories", 0) or 0
+                if 0 <= idx < len(meals_list):
+                    old_cal = meals_list[idx]["data"].get("calories", 0) or 0
                     scale = new_portion / prev_portion if prev_portion > 0 else 1
                     result["calories"] = round(old_cal * scale)
-                    meals[idx]["data"] = result
-                    meals[idx]["timestamp"] = utcnow_iso()
-                    last_detection[dish]["portion_eaten_percent"] = new_portion
-                    last_detection[dish]["timestamp"] = now
-                    save_meals()
+                    meals_list[idx]["data"] = result
+                    meals_list[idx]["timestamp"] = utcnow_iso()
+                    last_det[dish]["portion_eaten_percent"] = new_portion
+                    last_det[dish]["timestamp"] = now
+                    save_fn()
                     print(f"Updated: {dish} portion {prev_portion}% -> {new_portion}% ({old_cal} -> {result['calories']} cal)")
-                    return jsonify({"status": "updated", "meal": meals[idx]})
+                    return jsonify({"status": "updated", "meal": meals_list[idx]})
             else:
                 print(f"Duplicate skip: {dish} (portion +{portion_increase}% < {PORTION_INCREASE_THRESHOLD}%)")
                 return jsonify({"status": "duplicate"})
 
     ts = now.strftime("%Y%m%d_%H%M%S")
     filename = f"{ts}_{clean_dish_name(dish)}.jpg"
-    photo_store[filename] = (image_bytes, now)
+    photo_store_scope[filename] = (image_bytes, now)
 
     meal = {"timestamp": utcnow_iso(), "photo_filename": filename, "data": result}
-    meals.append(meal)
-    last_detection[dish] = {
+    meals_list.append(meal)
+    last_det[dish] = {
         "timestamp": now,
         "portion_eaten_percent": new_portion,
-        "meal_index": len(meals) - 1
+        "meal_index": len(meals_list) - 1
     }
-    save_meals()
+    save_fn()
     print(f"Logged: {dish} - {result.get('calories')} cal")
     return jsonify({"status": "saved", "meal": meal})
 
 @app.route("/meals", methods=["GET"])
 def get_meals():
-    return jsonify(meals)
+    meals_list, _, _, _, _ = get_scope()
+    return jsonify(meals_list)
 
 @app.route("/meals/add", methods=["POST"])
 def add_meal_manual():
+    meals_list, _, _, save_fn, _ = get_scope()
     data = request.json or {}
     meal = {
         "timestamp": utcnow_iso(),
@@ -293,38 +513,40 @@ def add_meal_manual():
             "confidence_percent": 100
         }
     }
-    meals.append(meal)
-    save_meals()
+    meals_list.append(meal)
+    save_fn()
     return jsonify({"status": "added", "meal": meal})
 
 @app.route("/meals/delete", methods=["POST"])
 def delete_meal():
+    meals_list, _, last_det, save_fn, _ = get_scope()
     ts = request.json.get("timestamp") if request.json else None
     if not ts:
         return jsonify({"error": "timestamp required"}), 400
-    before = len(meals)
-    idx = next((i for i, m in enumerate(meals) if m["timestamp"] == ts), None)
+    before = len(meals_list)
+    idx = next((i for i, m in enumerate(meals_list) if m["timestamp"] == ts), None)
     if idx is None:
         return jsonify({"error": "not found"}), 404
-    dish = meals[idx]["data"].get("dish_name")
-    meals.pop(idx)
+    dish = meals_list[idx]["data"].get("dish_name")
+    meals_list.pop(idx)
     # Rebuild last_detection indices after removal
-    if dish and dish in last_detection:
-        del last_detection[dish]
-    for i, m in enumerate(meals):
+    if dish and dish in last_det:
+        del last_det[dish]
+    for i, m in enumerate(meals_list):
         d = m["data"].get("dish_name")
-        if d and d in last_detection:
-            last_detection[d]["meal_index"] = i
-    save_meals()
-    print(f"Deleted meal at index {idx} (was {before} meals, now {len(meals)})")
+        if d and d in last_det:
+            last_det[d]["meal_index"] = i
+    save_fn()
+    print(f"Deleted meal at index {idx} (was {before} meals, now {len(meals_list)})")
     return jsonify({"status": "deleted"})
 
 @app.route("/today", methods=["GET"])
 def get_today():
+    meals_list, _, _, _, user = get_scope()
     today = datetime.now(timezone.utc).date().isoformat()
-    today_meals = [m for m in meals if m["timestamp"].startswith(today)]
+    today_meals = [m for m in meals_list if m["timestamp"].startswith(today)]
     liquids = [m for m in today_meals if m["data"].get("is_liquid")]
-    return jsonify({
+    response = {
         "date": today,
         "total_calories": sum(m["data"].get("calories") or 0 for m in today_meals),
         "total_protein_g": sum(m["data"].get("protein_g") or 0 for m in today_meals),
@@ -336,19 +558,50 @@ def get_today():
             for m in liquids
         ],
         "meals": today_meals
-    })
+    }
+    if user:
+        response["user"] = {"name": user["name"]}
+        response["goals"] = {
+            "calorie_goal": user["calorie_goal"],
+            "protein_goal_g": user["protein_goal_g"],
+            "carbs_goal_g": user["carbs_goal_g"],
+            "fats_goal_g": user["fats_goal_g"],
+            "water_goal_ml": 2000,
+        }
+    return jsonify(response)
 
 @app.route("/photos", methods=["GET"])
 def list_photos():
+    _, photo_store_scope, _, _, _ = get_scope()
     cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
-    recent = sorted(f for f, (_, ts) in photo_store.items() if ts >= cutoff)
+    recent = sorted(f for f, (_, ts) in photo_store_scope.items() if ts >= cutoff)
     return jsonify(recent)
 
 @app.route("/photos/<filename>", methods=["GET"])
 def get_photo(filename):
-    if filename not in photo_store:
+    _, photo_store_scope, _, _, _ = get_scope()
+    if filename not in photo_store_scope:
         return jsonify({"error": "Not found"}), 404
-    return Response(photo_store[filename][0], mimetype="image/jpeg")
+    return Response(photo_store_scope[filename][0], mimetype="image/jpeg")
+
+@app.route("/battery", methods=["GET"])
+def get_battery():
+    _, _, _, _, user = get_scope()
+    level = battery_levels.get(user["email"], last_battery_level) if user else last_battery_level
+    return jsonify({"level": level})
+
+@app.route("/battery", methods=["POST"])
+def set_battery():
+    global last_battery_level
+    data = request.json or {}
+    level = data.get("level")
+    if level is None:
+        return jsonify({"error": "level required"}), 400
+    _, _, _, _, user = get_scope()
+    if user:
+        battery_levels[user["email"]] = level
+    last_battery_level = level
+    return jsonify({"status": "ok"})
 
 @app.route("/debug_photo", methods=["GET"])
 def debug_photo():
@@ -361,6 +614,7 @@ def gallery():
     return send_file(os.path.join(os.path.dirname(__file__), "gallery.html"))
 
 load_meals()
+load_users()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
