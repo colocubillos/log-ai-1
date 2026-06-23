@@ -45,10 +45,12 @@ const STEP_COUNT = 8;
 
 export default function Onboarding() {
   const router = useRouter();
-  const { completeOnboarding } = useAuth();
+  const { user, updateProfile } = useAuth();
   const [step, setStep] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const [name, setName] = useState('');
+  const [name, setName] = useState(user?.name ?? '');
   const [age, setAge] = useState('');
   const [weightUnit, setWeightUnit] = useState<'kg' | 'lbs'>('kg');
   const [weightKgInput, setWeightKgInput] = useState('');
@@ -129,16 +131,24 @@ export default function Onboarding() {
       return;
     }
     if (!sex || !activityLevel || !goal || !weightKg || !heightCm || !ageNum) return;
-    await completeOnboarding({
-      name: name.trim(),
-      age: Math.round(ageNum),
-      weightKg,
-      heightCm,
-      sex,
-      activityLevel,
-      goal,
-    });
-    router.replace('/signup');
+    setError(null);
+    setSubmitting(true);
+    try {
+      await updateProfile({
+        name: name.trim(),
+        age: Math.round(ageNum),
+        weight_kg: weightKg,
+        height_cm: heightCm,
+        sex,
+        activity_level: activityLevel,
+        goal,
+      });
+      router.replace('/(tabs)');
+    } catch {
+      setError('Could not save your profile. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const back = () => {
@@ -281,8 +291,9 @@ export default function Onboarding() {
               </View>
               <Text style={styles.summaryNote}>
                 A quick preview using the Mifflin-St Jeor formula — our AI fine-tunes these for
-                your exact goal once you sign up.
+                your exact goal once you save.
               </Text>
+              {error && <Text style={styles.errorText}>{error}</Text>}
             </Step>
           )}
         </ScrollView>
@@ -293,6 +304,7 @@ export default function Onboarding() {
             label={step === STEP_COUNT - 1 ? "Let's go 🚀" : 'Next'}
             onPress={next}
             disabled={!canContinue()}
+            loading={submitting}
             style={{ flex: 1 }}
           />
         </View>
@@ -387,6 +399,12 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 13,
     marginTop: 16,
+    textAlign: 'center',
+  },
+  errorText: {
+    color: COLORS.danger,
+    fontSize: 13,
+    marginTop: 12,
     textAlign: 'center',
   },
   footer: {

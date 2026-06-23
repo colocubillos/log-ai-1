@@ -29,12 +29,15 @@ photo_store = {}   # filename -> (bytes, datetime)
 last_detection = {}  # dish_name -> {"timestamp": dt, "portion_eaten_percent": n, "meal_index": i}
 last_upload_bytes = None
 
-# Per-user state, keyed by email. Meals persist inside users.json; photos and
+# Closed system — exactly these two accounts, no open registration.
+FIXED_USERS = {"colo": "1234", "rishi": "1234"}
+
+# Per-user state, keyed by username. Meals persist inside users.json; photos and
 # dedup state are in-memory only (mirrors how the global photo_store already behaves).
 users = {}
-photos_by_user = {}          # email -> {filename: (bytes, datetime)}
-last_detection_by_user = {}  # email -> {dish_name -> {...}}
-battery_levels = {}          # email -> level
+photos_by_user = {}          # username -> {filename: (bytes, datetime)}
+last_detection_by_user = {}  # username -> {dish_name -> {...}}
+battery_levels = {}          # username -> level
 last_battery_level = None
 
 DUPLICATE_WINDOW_MINUTES = 20
@@ -47,9 +50,6 @@ ACTIVITY_MULTIPLIERS = {
     "active": 1.725,
     "very_active": 1.9,
 }
-
-REGISTER_FIELDS = ["email", "password", "name", "age", "weight_kg", "height_cm", "sex", "activity_level", "goal"]
-
 
 def load_meals():
     if not DATA_FILE.exists():
@@ -93,6 +93,38 @@ def save_users():
         USERS_FILE.write_text(json.dumps(users))
     except Exception as e:
         print(f"Could not save users: {e}")
+
+def seed_fixed_users():
+    """The only two accounts this app will ever have. Fills in placeholder
+    profile fields — the app sends real values via /profile the first time
+    each person logs in and completes onboarding."""
+    changed = False
+    for username, password in FIXED_USERS.items():
+        if username not in users:
+            users[username] = {
+                "username": username,
+                "password_hash": bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8"),
+                "name": username.capitalize(),
+                "age": 0,
+                "weight_kg": 0,
+                "height_cm": 0,
+                "sex": "male",
+                "activity_level": "sedentary",
+                "goal": "maintain",
+                "bmr": 0,
+                "tdee": 0,
+                "calorie_goal": 0,
+                "protein_goal_g": 0,
+                "carbs_goal_g": 0,
+                "fats_goal_g": 0,
+                "onboarded": False,
+                "token": None,
+                "meals": [],
+                "created_at": utcnow_iso(),
+            }
+            changed = True
+    if changed:
+        save_users()
 
 def clean_dish_name(name):
     return "".join(c if c.isalnum() or c in (' ', '-', '_') else '' for c in name).strip().replace(' ', '_')[:40]
@@ -241,11 +273,11 @@ def get_scope():
     token = get_auth_token()
     user = find_user_by_token(token) if token else None
     if user is not None:
-        email = user["email"]
-        if email not in last_detection_by_user:
-            last_detection_by_user[email] = build_last_detection(user["meals"])
-        photo_store_scope = photos_by_user.setdefault(email, {})
-        return user["meals"], photo_store_scope, last_detection_by_user[email], save_users, user
+        username = user["username"]
+        if username not in last_detection_by_user:
+            last_detection_by_user[username] = build_last_detection(user["meals"])
+        photo_store_scope = photos_by_user.setdefault(username, {})
+        return user["meals"], photo_store_scope, last_detection_by_user[username], save_users, user
     return meals, photo_store, last_detection, save_meals, None
 
 @app.route("/")
@@ -268,62 +300,19 @@ def check_capture():
         return jsonify({"capture": True})
     return jsonify({"capture": False})
 
-@app.route("/register", methods=["POST"])
-def register():
-    data = request.json or {}
-    missing = [f for f in REGISTER_FIELDS if data.get(f) is None or data.get(f) == ""]
-    if missing:
-        return jsonify({"error": f"Missing fields: {', '.join(missing)}"}), 400
-
-    email = data["email"].strip().lower()
-    if email in users:
-        return jsonify({"error": "Email already registered"}), 409
-
-    try:
-        age = int(data["age"])
-        weight_kg = float(data["weight_kg"])
-        height_cm = float(data["height_cm"])
-    except (TypeError, ValueError):
-        return jsonify({"error": "age, weight_kg, and height_cm must be numbers"}), 400
-
-    sex = data["sex"]
-    activity_level = data["activity_level"]
-    goal = data["goal"]
-    goals = estimate_goals_with_ai(sex, weight_kg, height_cm, age, activity_level, goal)
-    token = secrets.token_urlsafe(32)
-
-    users[email] = {
-        "email": email,
-        "password_hash": bcrypt.hashpw(data["password"].encode("utf-8"), bcrypt.gensalt()).decode("utf-8"),
-        "name": data["name"],
-        "age": age,
-        "weight_kg": weight_kg,
-        "height_cm": height_cm,
-        "sex": sex,
-        "activity_level": activity_level,
-        "goal": goal,
-        **goals,
-        "token": token,
-        "meals": [],
-        "created_at": utcnow_iso(),
-    }
-    save_users()
-    print(f"Registered user: {email}")
-    return jsonify({"token": token, "user": public_user(users[email])})
-
 @app.route("/login", methods=["POST"])
 def login():
     data = request.json or {}
-    email = (data.get("email") or "").strip().lower()
+    username = (data.get("username") or "").strip().lower()
     password = data.get("password") or ""
-    user = users.get(email)
+    user = users.get(username)
     if not user or not bcrypt.checkpw(password.encode("utf-8"), user["password_hash"].encode("utf-8")):
-        return jsonify({"error": "Invalid email or password"}), 401
+        return jsonify({"error": "Invalid username or password"}), 401
 
     token = secrets.token_urlsafe(32)
     user["token"] = token
     save_users()
-    print(f"Login: {email}")
+    print(f"Login: {username}")
     return jsonify({"token": token, "user": public_user(user)})
 
 @app.route("/logout", methods=["POST"])
@@ -363,6 +352,7 @@ def update_profile():
 
     goals = estimate_goals_with_ai(user["sex"], user["weight_kg"], user["height_cm"], user["age"], user["activity_level"], user["goal"])
     user.update(goals)
+    user["onboarded"] = True
     save_users()
     return jsonify({"user": public_user(user)})
 
@@ -377,7 +367,7 @@ def upload_photo():
     photo = request.files["photo"]
     image_bytes = photo.read()
     last_upload_bytes = image_bytes
-    print(f"Photo received ({len(image_bytes)} bytes)" + (f" for {user['email']}" if user else ""))
+    print(f"Photo received ({len(image_bytes)} bytes)" + (f" for {user['username']}" if user else ""))
 
     cleanup_old_photos(photo_store_scope)
     enhanced = enhance_image(image_bytes)
@@ -634,7 +624,7 @@ def get_photo(filename):
 @app.route("/battery", methods=["GET"])
 def get_battery():
     _, _, _, _, user = get_scope()
-    level = battery_levels.get(user["email"], last_battery_level) if user else last_battery_level
+    level = battery_levels.get(user["username"], last_battery_level) if user else last_battery_level
     return jsonify({"level": level})
 
 @app.route("/battery", methods=["POST"])
@@ -646,7 +636,7 @@ def set_battery():
         return jsonify({"error": "level required"}), 400
     _, _, _, _, user = get_scope()
     if user:
-        battery_levels[user["email"]] = level
+        battery_levels[user["username"]] = level
     last_battery_level = level
     return jsonify({"status": "ok"})
 
@@ -662,6 +652,7 @@ def gallery():
 
 load_meals()
 load_users()
+seed_fixed_users()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))

@@ -9,28 +9,22 @@ import { BleProvider } from '../context/BleContext';
 import { COLORS } from '../constants/theme';
 
 function RootNavigation() {
-  const { isLoading, token, hasOnboarded, hasRegisteredBefore } = useAuth();
+  const { isLoading, token, user } = useAuth();
   const router = useRouter();
   const segments = useSegments();
 
   useEffect(() => {
     if (isLoading) return;
     const current = segments[0];
-    const unauthScreens = ['onboarding', 'login', 'signup'];
 
-    if (!hasOnboarded) {
+    if (!token) {
+      if (current !== 'login') router.replace('/login');
+    } else if (!user?.onboarded) {
       if (current !== 'onboarding') router.replace('/onboarding');
-    } else if (!token) {
-      // Once onboarded, the user can freely move between login and signup
-      // (e.g. via "create an account" / "log in instead" links) — only force
-      // a default landing screen if they're not on either already.
-      if (current !== 'login' && current !== 'signup') {
-        router.replace(hasRegisteredBefore ? '/login' : '/signup');
-      }
-    } else if (unauthScreens.includes(current as string)) {
+    } else if (current === 'login' || current === 'onboarding') {
       router.replace('/(tabs)');
     }
-  }, [isLoading, hasOnboarded, hasRegisteredBefore, token, segments]);
+  }, [isLoading, token, user?.onboarded, segments]);
 
   if (isLoading) {
     return (

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { KeyboardAvoidingView, Platform, StyleSheet, Text, TextInput, TouchableOpacity } from 'react-native';
+import { KeyboardAvoidingView, Platform, StyleSheet, Text, TextInput } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { PrimaryButton } from '../components/PrimaryButton';
@@ -10,7 +10,7 @@ import { ApiError } from '../lib/api';
 export default function Login() {
   const router = useRouter();
   const { login } = useAuth();
-  const [email, setEmail] = useState('');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -19,7 +19,7 @@ export default function Login() {
     setError(null);
     setLoading(true);
     try {
-      await login(email.trim(), password);
+      await login(username.trim(), password);
       router.replace('/(tabs)');
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'Something went wrong. Please try again.');
@@ -31,18 +31,17 @@ export default function Login() {
   return (
     <SafeAreaView style={styles.safe}>
       <KeyboardAvoidingView style={styles.content} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <Text style={styles.title}>Welcome back</Text>
+        <Text style={styles.title}>log.ai 🥗</Text>
         <Text style={styles.subtitle}>Log in to see today's progress.</Text>
 
         <TextInput
           style={styles.input}
-          value={email}
-          onChangeText={setEmail}
-          placeholder="Email"
+          value={username}
+          onChangeText={setUsername}
+          placeholder="Username"
           placeholderTextColor="#aaa"
           autoCapitalize="none"
-          keyboardType="email-address"
-          autoComplete="email"
+          autoComplete="username"
         />
         <TextInput
           style={[styles.input, { marginTop: 12 }]}
@@ -60,13 +59,9 @@ export default function Login() {
           label="Log in"
           onPress={onSubmit}
           loading={loading}
-          disabled={!email.trim() || !password}
+          disabled={!username.trim() || !password}
           style={{ marginTop: 20 }}
         />
-
-        <TouchableOpacity style={styles.linkWrap} onPress={() => router.push('/signup')}>
-          <Text style={styles.linkText}>Don't have an account? Sign up</Text>
-        </TouchableOpacity>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -106,14 +101,5 @@ const styles = StyleSheet.create({
     color: COLORS.danger,
     marginTop: 12,
     fontSize: 14,
-  },
-  linkWrap: {
-    marginTop: 20,
-    alignItems: 'center',
-  },
-  linkText: {
-    color: COLORS.accent,
-    fontSize: 14,
-    fontWeight: '600',
   },
 });

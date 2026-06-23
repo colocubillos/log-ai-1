@@ -23,19 +23,28 @@ npx expo start
 ```
 
 Scan the QR code with the **Expo Go** app on your iPhone (or press `i` for the iOS Simulator).
-Everything in this app — onboarding, signup/login, dashboard, gallery, profile — runs fully
-in Expo Go.
+Everything in this app — login, onboarding, dashboard, gallery, profile — runs fully in Expo Go.
 
 ## Auth flow
 
-1. First launch → multi-step **onboarding** (name, age, weight, height, sex, activity level,
-   goal). BMR/TDEE/macros are calculated on-device with the Mifflin-St Jeor formula
-   (`lib/nutrition.ts`) for an instant preview, then recalculated and stored server-side at
-   signup (`calculate_goals()` in `logai-server/server.py`) so both sides agree.
-2. **Signup** (email + password) creates the account and logs you in.
+This is a closed system for exactly two people — there is no open registration. The backend
+seeds two fixed accounts on startup (`FIXED_USERS` in `server.py`):
+
+| Username | Password |
+|----------|----------|
+| `colo`   | `1234`   |
+| `rishi`  | `1234`   |
+
+1. **Login** with one of the two usernames above.
+2. If that account hasn't completed onboarding yet (`user.onboarded === false`), the app shows
+   the multi-step **onboarding** flow (name, age, weight, height, sex, activity level, goal).
+   BMR/TDEE/macros get an instant on-device preview via the Mifflin-St Jeor formula
+   (`lib/nutrition.ts`), then on submit the profile is POSTed to `/profile`, which asks GPT-4o-mini
+   to personalize the calorie/macro targets (`estimate_goals_with_ai()` in `server.py`, with an
+   automatic fallback to the plain formula if the AI call fails) and marks the account onboarded.
 3. The auth token is persisted in `AsyncStorage`, so you stay logged in across app restarts.
-4. If you log out (Profile tab), you'll see a **Login** screen on next launch instead of
-   onboarding again.
+4. Logging out (Profile tab) returns to the Login screen — onboarding state lives server-side
+   per-username, so it's never repeated once completed, even after logout/reinstall.
 
 ## BLE — important limitation
 
@@ -61,22 +70,22 @@ cannot load.
 
 ```
 app/
-  _layout.tsx          root layout — auth-gated redirects (onboarding/login/signup/tabs)
-  onboarding.tsx        multi-step profile + goal calculation
-  signup.tsx / login.tsx
+  _layout.tsx          root layout — auth-gated redirects (login/onboarding/tabs)
+  login.tsx             username + password (colo / rishi)
+  onboarding.tsx         multi-step profile + goal calculation, shown post-login if not onboarded
   edit-profile.tsx
   (tabs)/
     _layout.tsx         bottom tab bar
     index.tsx           Dashboard — calorie/macro rings, water, battery, today's meals
     gallery.tsx          Gallery — photo grid + fullscreen nutrition detail
     profile.tsx          Profile — stats, streak, edit, logout
-components/             ProgressRing, PrimaryButton, OptionPicker, etc.
+components/             ProgressRing, PrimaryButton, OptionPicker, ExpandableMealCard, etc.
 context/
-  AuthContext.tsx        token/user persistence (AsyncStorage), register/login/logout
+  AuthContext.tsx        token/user persistence (AsyncStorage), login/logout/updateProfile
   BleContext.tsx          BLE status (stubbed — see above)
 lib/
   api.ts                  fetch wrapper for the backend
-  nutrition.ts            BMR/TDEE/macro calc (mirrors server.py)
+  nutrition.ts            BMR/TDEE/macro calc (mirrors server.py, used for the onboarding preview)
   streak.ts                consecutive-day streak calc
   usePolling.ts            10s auto-refresh hook used by Dashboard & Gallery
 constants/theme.ts        colors (white/black/#00c46a accent)
@@ -85,8 +94,13 @@ constants/theme.ts        colors (white/black/#00c46a accent)
 ## Backend changes that ship with this app
 
 `logai-server/server.py` gained:
-- `POST /register`, `POST /login`, `POST /logout`, `POST /profile` — bcrypt-hashed passwords,
-  opaque tokens stored per-user in `users.json`.
+- `seed_fixed_users()` — seeds exactly the `colo`/`rishi` accounts on startup (no open
+  registration endpoint exists).
+- `POST /login`, `POST /logout`, `POST /profile` — bcrypt-hashed passwords, opaque tokens
+  stored per-user in `users.json`. `/profile` both completes onboarding (sets `onboarded: true`)
+  and handles later edits.
+- `estimate_goals_with_ai()` — asks GPT-4o-mini to personalize the Mifflin-St Jeor calorie/macro
+  calc per goal and activity level, falling back to the plain formula if the AI call fails.
 - Every data endpoint (`/today`, `/upload`, `/meals`, `/meals/add`, `/meals/delete`, `/photos`,
   `/photos/<filename>`, `/battery`) now accepts an optional `Authorization: Bearer <token>`
   header. With a valid token you get that user's own meals/photos; with no token (or an

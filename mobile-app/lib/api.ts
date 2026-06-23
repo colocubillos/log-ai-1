@@ -1,7 +1,7 @@
 export const API_BASE_URL = 'https://log-ai-1-production.up.railway.app';
 
 export interface ApiUser {
-  email: string;
+  username: string;
   name: string;
   age: number;
   weight_kg: number;
@@ -15,12 +15,11 @@ export interface ApiUser {
   protein_goal_g: number;
   carbs_goal_g: number;
   fats_goal_g: number;
+  onboarded: boolean;
   created_at: string;
 }
 
-export interface RegisterPayload {
-  email: string;
-  password: string;
+export interface ProfilePayload {
   name: string;
   age: number;
   weight_kg: number;
@@ -101,22 +100,16 @@ async function request<T>(path: string, options: RequestInit = {}, token?: strin
 }
 
 export const api = {
-  register(payload: RegisterPayload) {
-    return request<{ token: string; user: ApiUser }>('/register', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-  login(email: string, password: string) {
+  login(username: string, password: string) {
     return request<{ token: string; user: ApiUser }>('/login', {
       method: 'POST',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ username, password }),
     });
   },
   logout(token: string) {
     return request<{ status: string }>('/logout', { method: 'POST' }, token);
   },
-  updateProfile(token: string, payload: Partial<RegisterPayload>) {
+  updateProfile(token: string, payload: Partial<ProfilePayload>) {
     return request<{ user: ApiUser }>('/profile', { method: 'POST', body: JSON.stringify(payload) }, token);
   },
   getToday(token: string) {
