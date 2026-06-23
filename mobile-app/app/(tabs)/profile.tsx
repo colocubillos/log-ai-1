@@ -11,6 +11,7 @@ import { computeStreak } from '../../lib/streak';
 const GOAL_LABELS: Record<string, string> = {
   lose_weight: 'Lose weight',
   gain_muscle: 'Gain muscle',
+  body_recomp: 'Build muscle & lean out',
   maintain: 'Maintain',
   improve_health: 'Improve health',
 };

@@ -29,6 +29,7 @@ const ACTIVITY_OPTIONS: { value: ActivityLevel; label: string; emoji: string }[]
 const GOAL_OPTIONS: { value: Goal; label: string; emoji: string }[] = [
   { value: 'lose_weight', label: 'Lose weight', emoji: '🔥' },
   { value: 'gain_muscle', label: 'Gain muscle', emoji: '💪' },
+  { value: 'body_recomp', label: 'Build muscle & lean out', emoji: '⚔️' },
   { value: 'maintain', label: 'Maintain', emoji: '⚖️' },
   { value: 'improve_health', label: 'Improve health', emoji: '🌿' },
 ];

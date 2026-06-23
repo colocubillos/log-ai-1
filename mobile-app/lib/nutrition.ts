@@ -1,6 +1,6 @@
 export type Sex = 'male' | 'female';
 export type ActivityLevel = 'sedentary' | 'light' | 'moderate' | 'active' | 'very_active';
-export type Goal = 'lose_weight' | 'gain_muscle' | 'maintain' | 'improve_health';
+export type Goal = 'lose_weight' | 'gain_muscle' | 'body_recomp' | 'maintain' | 'improve_health';
 
 const ACTIVITY_MULTIPLIERS: Record<ActivityLevel, number> = {
   sedentary: 1.2,
@@ -46,6 +46,11 @@ export function calculateGoals(
     proteinPerKg = 2.0;
   } else if (goal === 'gain_muscle') {
     calorieGoal = tdee + 300;
+    proteinPerKg = 2.2;
+  } else if (goal === 'body_recomp') {
+    // Build muscle + lose fat at once needs a modest deficit (not a surplus) with
+    // protein at the high end — there's no realistic way to do both with a surplus.
+    calorieGoal = tdee - 250;
     proteinPerKg = 2.2;
   } else {
     calorieGoal = tdee;

@@ -168,6 +168,11 @@ def calculate_goals(sex, weight_kg, height_cm, age, activity_level, goal):
     elif goal == "gain_muscle":
         calorie_goal = tdee + 300
         protein_per_kg = 2.2
+    elif goal == "body_recomp":
+        # Build muscle + lose fat at once needs a modest deficit (not a surplus) with
+        # protein at the high end — there's no realistic way to do both with a surplus.
+        calorie_goal = tdee - 250
+        protein_per_kg = 2.2
     else:  # maintain / improve_health
         calorie_goal = tdee
         protein_per_kg = 1.6
@@ -201,9 +206,12 @@ def estimate_goals_with_ai(sex, weight_kg, height_cm, age, activity_level, goal)
                 {
                     "role": "system",
                     "content": (
-                        "You are an expert sports dietitian AI. You always respond with valid JSON only. "
-                        "Stay within safe, evidence-based ranges — never below 1200 kcal/day, never above "
-                        "1.0g protein per pound of bodyweight."
+                        "You are an expert sports dietitian AI. You always respond with valid JSON only — "
+                        "concrete integer gram/kcal values, never ranges, never vague language like "
+                        "'around' or 'approximately'. Stay within safe, evidence-based ranges: never below "
+                        "1200 kcal/day, never above 1.0g protein per pound of bodyweight, and never a "
+                        "deficit deeper than ~20% below TDEE (deeper cuts risk muscle loss, which defeats "
+                        "muscle-building goals)."
                     )
                 },
                 {
@@ -214,10 +222,15 @@ def estimate_goals_with_ai(sex, weight_kg, height_cm, age, activity_level, goal)
                         f"Mifflin-St Jeor reference calc: BMR={formula['bmr']} kcal, TDEE={formula['tdee']} kcal, "
                         f"calorie_goal={formula['calorie_goal']}, protein_goal_g={formula['protein_goal_g']}, "
                         f"carbs_goal_g={formula['carbs_goal_g']}, fats_goal_g={formula['fats_goal_g']}.\n\n"
-                        "Use that as your baseline and make small, sensible adjustments for this person's "
-                        "specific goal and activity level (e.g. slightly higher protein for gain_muscle, "
-                        "a touch more conservative deficit for lose_weight). Return ONLY this JSON with "
-                        "integers:\n"
+                        "Use that as your baseline and make small, realistic adjustments for this specific "
+                        "goal and activity level:\n"
+                        "- lose_weight: moderate deficit, protein high enough to preserve muscle\n"
+                        "- gain_muscle: calorie surplus, high protein\n"
+                        "- body_recomp (building muscle while leaning out at the same time): a MODEST "
+                        "deficit (not a surplus — there is no realistic way to do both with a surplus), "
+                        "protein at the high end (~2.0-2.2g/kg) to protect and build muscle through the cut\n"
+                        "- maintain / improve_health: maintenance calories, balanced macros\n\n"
+                        "Return ONLY this JSON with concrete integers — no ranges:\n"
                         "{\"bmr\": number, \"tdee\": number, \"calorie_goal\": number, "
                         "\"protein_goal_g\": number, \"carbs_goal_g\": number, \"fats_goal_g\": number}"
                     )

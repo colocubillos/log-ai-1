@@ -37,6 +37,7 @@ const ACTIVITY_OPTIONS: { value: ActivityLevel; label: string; subtitle: string;
 const GOAL_OPTIONS: { value: Goal; label: string; subtitle: string; emoji: string }[] = [
   { value: 'lose_weight', label: 'Lose weight', subtitle: 'Calorie deficit, preserve muscle', emoji: '🔥' },
   { value: 'gain_muscle', label: 'Gain muscle', subtitle: 'Calorie surplus, high protein', emoji: '💪' },
+  { value: 'body_recomp', label: 'Build muscle & lean out', subtitle: 'Modest deficit, high protein — not a surplus', emoji: '⚔️' },
   { value: 'maintain', label: 'Maintain', subtitle: 'Stay at current weight', emoji: '⚖️' },
   { value: 'improve_health', label: 'Improve health', subtitle: 'Balanced nutrition, no deficit', emoji: '🌿' },
 ];
