@@ -18,19 +18,19 @@ import { COLORS } from '../constants/theme';
 import { useAuth } from '../context/AuthContext';
 import { ActivityLevel, Goal, Sex } from '../lib/nutrition';
 
-const ACTIVITY_OPTIONS: { value: ActivityLevel; label: string }[] = [
-  { value: 'sedentary', label: 'Sedentary' },
-  { value: 'light', label: 'Lightly active' },
-  { value: 'moderate', label: 'Moderately active' },
-  { value: 'active', label: 'Active' },
-  { value: 'very_active', label: 'Very active' },
+const ACTIVITY_OPTIONS: { value: ActivityLevel; label: string; emoji: string }[] = [
+  { value: 'sedentary', label: 'Sedentary', emoji: '🪑' },
+  { value: 'light', label: 'Lightly active', emoji: '🚶' },
+  { value: 'moderate', label: 'Moderately active', emoji: '🏃' },
+  { value: 'active', label: 'Active', emoji: '🏋️' },
+  { value: 'very_active', label: 'Very active', emoji: '⚡' },
 ];
 
-const GOAL_OPTIONS: { value: Goal; label: string }[] = [
-  { value: 'lose_weight', label: 'Lose weight' },
-  { value: 'gain_muscle', label: 'Gain muscle' },
-  { value: 'maintain', label: 'Maintain' },
-  { value: 'improve_health', label: 'Improve health' },
+const GOAL_OPTIONS: { value: Goal; label: string; emoji: string }[] = [
+  { value: 'lose_weight', label: 'Lose weight', emoji: '🔥' },
+  { value: 'gain_muscle', label: 'Gain muscle', emoji: '💪' },
+  { value: 'maintain', label: 'Maintain', emoji: '⚖️' },
+  { value: 'improve_health', label: 'Improve health', emoji: '🌿' },
 ];
 
 export default function EditProfile() {
@@ -95,8 +95,8 @@ export default function EditProfile() {
           <Field label="Sex">
             <OptionPicker
               options={[
-                { value: 'male', label: 'Male' },
-                { value: 'female', label: 'Female' },
+                { value: 'female', label: 'Female', emoji: '♀️' },
+                { value: 'male', label: 'Male', emoji: '♂️' },
               ]}
               value={sex}
               onChange={setSex}

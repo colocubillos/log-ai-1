@@ -154,6 +154,53 @@ def calculate_goals(sex, weight_kg, height_cm, age, activity_level, goal):
         "fats_goal_g": round(fats_g),
     }
 
+GOAL_FIELDS = ["bmr", "tdee", "calorie_goal", "protein_goal_g", "carbs_goal_g", "fats_goal_g"]
+
+def estimate_goals_with_ai(sex, weight_kg, height_cm, age, activity_level, goal):
+    """Mifflin-St Jeor gives a reference calc; GPT personalizes it for this person's
+    goal/activity nuance. Falls back to the plain formula if the AI call fails or
+    returns something unusable, so registration/profile updates never break."""
+    formula = calculate_goals(sex, weight_kg, height_cm, age, activity_level, goal)
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            response_format={"type": "json_object"},
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an expert sports dietitian AI. You always respond with valid JSON only. "
+                        "Stay within safe, evidence-based ranges — never below 1200 kcal/day, never above "
+                        "1.0g protein per pound of bodyweight."
+                    )
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Person: {sex}, {age} years old, {weight_kg}kg, {height_cm}cm, "
+                        f"activity level '{activity_level}', goal '{goal}'.\n\n"
+                        f"Mifflin-St Jeor reference calc: BMR={formula['bmr']} kcal, TDEE={formula['tdee']} kcal, "
+                        f"calorie_goal={formula['calorie_goal']}, protein_goal_g={formula['protein_goal_g']}, "
+                        f"carbs_goal_g={formula['carbs_goal_g']}, fats_goal_g={formula['fats_goal_g']}.\n\n"
+                        "Use that as your baseline and make small, sensible adjustments for this person's "
+                        "specific goal and activity level (e.g. slightly higher protein for gain_muscle, "
+                        "a touch more conservative deficit for lose_weight). Return ONLY this JSON with "
+                        "integers:\n"
+                        "{\"bmr\": number, \"tdee\": number, \"calorie_goal\": number, "
+                        "\"protein_goal_g\": number, \"carbs_goal_g\": number, \"fats_goal_g\": number}"
+                    )
+                }
+            ],
+            max_tokens=200,
+        )
+        result = json.loads(response.choices[0].message.content)
+        if all(isinstance(result.get(k), (int, float)) for k in GOAL_FIELDS):
+            return {k: round(result[k]) for k in GOAL_FIELDS}
+        print(f"AI goal estimate missing fields, using formula fallback: {result}")
+    except Exception as e:
+        print(f"AI goal estimation failed, using formula fallback: {e}")
+    return formula
+
 def public_user(user):
     return {k: v for k, v in user.items() if k not in ("password_hash", "token", "meals")}
 
@@ -242,7 +289,7 @@ def register():
     sex = data["sex"]
     activity_level = data["activity_level"]
     goal = data["goal"]
-    goals = calculate_goals(sex, weight_kg, height_cm, age, activity_level, goal)
+    goals = estimate_goals_with_ai(sex, weight_kg, height_cm, age, activity_level, goal)
     token = secrets.token_urlsafe(32)
 
     users[email] = {
@@ -314,7 +361,7 @@ def update_profile():
     except (TypeError, ValueError):
         return jsonify({"error": "age, weight_kg, and height_cm must be numbers"}), 400
 
-    goals = calculate_goals(user["sex"], user["weight_kg"], user["height_cm"], user["age"], user["activity_level"], user["goal"])
+    goals = estimate_goals_with_ai(user["sex"], user["weight_kg"], user["height_cm"], user["age"], user["activity_level"], user["goal"])
     user.update(goals)
     save_users()
     return jsonify({"user": public_user(user)})

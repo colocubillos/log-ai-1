@@ -26,19 +26,19 @@ import {
   lbsToKg,
 } from '../lib/nutrition';
 
-const ACTIVITY_OPTIONS: { value: ActivityLevel; label: string; subtitle: string }[] = [
-  { value: 'sedentary', label: 'Sedentary', subtitle: 'Little or no exercise' },
-  { value: 'light', label: 'Lightly active', subtitle: 'Exercise 1-3 days/week' },
-  { value: 'moderate', label: 'Moderately active', subtitle: 'Exercise 3-5 days/week' },
-  { value: 'active', label: 'Active', subtitle: 'Exercise 6-7 days/week' },
-  { value: 'very_active', label: 'Very active', subtitle: 'Hard exercise daily, physical job' },
+const ACTIVITY_OPTIONS: { value: ActivityLevel; label: string; subtitle: string; emoji: string }[] = [
+  { value: 'sedentary', label: 'Sedentary', subtitle: 'Little or no exercise', emoji: '🪑' },
+  { value: 'light', label: 'Lightly active', subtitle: 'Exercise 1-3 days/week', emoji: '🚶' },
+  { value: 'moderate', label: 'Moderately active', subtitle: 'Exercise 3-5 days/week', emoji: '🏃' },
+  { value: 'active', label: 'Active', subtitle: 'Exercise 6-7 days/week', emoji: '🏋️' },
+  { value: 'very_active', label: 'Very active', subtitle: 'Hard exercise daily, physical job', emoji: '⚡' },
 ];
 
-const GOAL_OPTIONS: { value: Goal; label: string; subtitle: string }[] = [
-  { value: 'lose_weight', label: 'Lose weight', subtitle: 'Calorie deficit, preserve muscle' },
-  { value: 'gain_muscle', label: 'Gain muscle', subtitle: 'Calorie surplus, high protein' },
-  { value: 'maintain', label: 'Maintain', subtitle: 'Stay at current weight' },
-  { value: 'improve_health', label: 'Improve health', subtitle: 'Balanced nutrition, no deficit' },
+const GOAL_OPTIONS: { value: Goal; label: string; subtitle: string; emoji: string }[] = [
+  { value: 'lose_weight', label: 'Lose weight', subtitle: 'Calorie deficit, preserve muscle', emoji: '🔥' },
+  { value: 'gain_muscle', label: 'Gain muscle', subtitle: 'Calorie surplus, high protein', emoji: '💪' },
+  { value: 'maintain', label: 'Maintain', subtitle: 'Stay at current weight', emoji: '⚖️' },
+  { value: 'improve_health', label: 'Improve health', subtitle: 'Balanced nutrition, no deficit', emoji: '🌿' },
 ];
 
 const STEP_COUNT = 8;
@@ -248,8 +248,8 @@ export default function Onboarding() {
             <Step title="Sex">
               <OptionPicker
                 options={[
-                  { value: 'male', label: 'Male' },
-                  { value: 'female', label: 'Female' },
+                  { value: 'female', label: 'Female', emoji: '♀️' },
+                  { value: 'male', label: 'Male', emoji: '♂️' },
                 ]}
                 value={sex}
                 onChange={setSex}
@@ -270,17 +270,18 @@ export default function Onboarding() {
           )}
 
           {step === 7 && goals && (
-            <Step title="Your personalized targets">
+            <Step title="🎯 Your personalized targets">
               <View style={styles.summaryCard}>
-                <SummaryRow label="Daily calories" value={`${goals.calorieGoal} cal`} />
-                <SummaryRow label="Protein" value={`${goals.proteinGoalG} g`} />
-                <SummaryRow label="Carbs" value={`${goals.carbsGoalG} g`} />
-                <SummaryRow label="Fats" value={`${goals.fatsGoalG} g`} />
-                <SummaryRow label="BMR" value={`${goals.bmr} cal`} />
-                <SummaryRow label="TDEE" value={`${goals.tdee} cal`} />
+                <SummaryRow label="🔥 Daily calories" value={`${goals.calorieGoal} cal`} />
+                <SummaryRow label="🥩 Protein" value={`${goals.proteinGoalG} g`} />
+                <SummaryRow label="🌾 Carbs" value={`${goals.carbsGoalG} g`} />
+                <SummaryRow label="🥑 Fats" value={`${goals.fatsGoalG} g`} />
+                <SummaryRow label="⚙️ BMR" value={`${goals.bmr} cal`} />
+                <SummaryRow label="⚡ TDEE" value={`${goals.tdee} cal`} />
               </View>
               <Text style={styles.summaryNote}>
-                Calculated with the Mifflin-St Jeor formula based on your stats and goal.
+                A quick preview using the Mifflin-St Jeor formula — our AI fine-tunes these for
+                your exact goal once you sign up.
               </Text>
             </Step>
           )}
@@ -289,7 +290,7 @@ export default function Onboarding() {
         <View style={styles.footer}>
           {step > 0 && <PrimaryButton label="Back" variant="outline" onPress={back} style={{ flex: 1 }} />}
           <PrimaryButton
-            label={step === STEP_COUNT - 1 ? 'Get started' : 'Next'}
+            label={step === STEP_COUNT - 1 ? "Let's go 🚀" : 'Next'}
             onPress={next}
             disabled={!canContinue()}
             style={{ flex: 1 }}

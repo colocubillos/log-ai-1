@@ -5,6 +5,7 @@ export interface Option<T extends string> {
   value: T;
   label: string;
   subtitle?: string;
+  emoji?: string;
 }
 
 interface OptionPickerProps<T extends string> {
@@ -25,8 +26,11 @@ export function OptionPicker<T extends string>({ options, value, onChange }: Opt
             onPress={() => onChange(opt.value)}
             activeOpacity={0.8}
           >
+            {opt.emoji ? <Text style={styles.emoji}>{opt.emoji}</Text> : null}
             <Text style={[styles.label, selected && styles.labelSelected]}>{opt.label}</Text>
-            {opt.subtitle ? <Text style={styles.subtitle}>{opt.subtitle}</Text> : null}
+            {opt.subtitle ? (
+              <Text style={[styles.subtitle, selected && styles.subtitleSelected]}>{opt.subtitle}</Text>
+            ) : null}
           </TouchableOpacity>
         );
       })}
@@ -41,13 +45,17 @@ const styles = StyleSheet.create({
   option: {
     borderWidth: 1.5,
     borderColor: COLORS.border,
-    borderRadius: 14,
-    paddingVertical: 14,
-    paddingHorizontal: 16,
+    borderRadius: 16,
+    paddingVertical: 16,
+    paddingHorizontal: 18,
   },
   optionSelected: {
-    borderColor: COLORS.accent,
-    backgroundColor: COLORS.accentSoft,
+    borderColor: COLORS.text,
+    backgroundColor: COLORS.text,
+  },
+  emoji: {
+    fontSize: 24,
+    marginBottom: 6,
   },
   label: {
     fontSize: 16,
@@ -55,11 +63,14 @@ const styles = StyleSheet.create({
     color: COLORS.text,
   },
   labelSelected: {
-    color: COLORS.accent,
+    color: '#ffffff',
   },
   subtitle: {
-    fontSize: 13,
+    fontSize: 12,
     color: COLORS.textMuted,
-    marginTop: 2,
+    marginTop: 3,
+  },
+  subtitleSelected: {
+    color: '#cccccc',
   },
 });

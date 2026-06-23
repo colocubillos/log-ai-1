@@ -43,7 +43,7 @@ export default function Profile() {
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <ScrollView contentContainerStyle={styles.content}>
-        <Text style={styles.title}>Profile</Text>
+        <Text style={styles.title}>👤 Profile</Text>
 
         <View style={styles.card}>
           <Text style={styles.name}>{user.name}</Text>
@@ -51,16 +51,16 @@ export default function Profile() {
         </View>
 
         <View style={styles.streakCard}>
-          <Text style={styles.streakValue}>{streak ?? '—'}</Text>
+          <Text style={styles.streakValue}>🔥 {streak ?? '—'}</Text>
           <Text style={styles.streakLabel}>day streak</Text>
         </View>
 
         <View style={styles.card}>
-          <Text style={styles.cardTitle}>Daily targets</Text>
-          <StatRow label="Calories" value={`${user.calorie_goal} cal`} />
-          <StatRow label="Protein" value={`${user.protein_goal_g} g`} />
-          <StatRow label="Carbs" value={`${user.carbs_goal_g} g`} />
-          <StatRow label="Fats" value={`${user.fats_goal_g} g`} />
+          <Text style={styles.cardTitle}>🎯 Daily targets</Text>
+          <StatRow label="🔥 Calories" value={`${user.calorie_goal} cal`} />
+          <StatRow label="🥩 Protein" value={`${user.protein_goal_g} g`} />
+          <StatRow label="🌾 Carbs" value={`${user.carbs_goal_g} g`} />
+          <StatRow label="🥑 Fats" value={`${user.fats_goal_g} g`} />
         </View>
 
         <View style={styles.card}>

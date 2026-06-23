@@ -1,10 +1,10 @@
 import { useCallback } from 'react';
-import { RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { ProgressRing } from '../../components/ProgressRing';
-import { MealListItem } from '../../components/MealListItem';
-import { COLORS, RING_COLORS } from '../../constants/theme';
+import { ExpandableMealCard } from '../../components/ExpandableMealCard';
+import { COLORS, MACRO_SOFT, RING_COLORS } from '../../constants/theme';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../lib/api';
 import { usePolling } from '../../lib/usePolling';
@@ -26,7 +26,7 @@ export default function Dashboard() {
   }, [token]);
 
   const { data: today, refresh: refreshToday } = usePolling(fetchToday, REFRESH_MS, [token]);
-  const { data: battery } = usePolling(fetchBattery, REFRESH_MS, [token]);
+  const { data: battery, refresh: refreshBattery } = usePolling(fetchBattery, REFRESH_MS, [token]);
 
   const calorieGoal = today?.goals?.calorie_goal ?? user?.calorie_goal ?? 2000;
   const proteinGoal = today?.goals?.protein_goal_g ?? user?.protein_goal_g ?? 1;
@@ -49,72 +49,101 @@ export default function Dashboard() {
   const meals = today?.meals ?? [];
   const sortedMeals = [...meals].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 
+  const refreshAll = () => {
+    refreshToday();
+    refreshBattery();
+  };
+
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <ScrollView
         contentContainerStyle={styles.content}
-        refreshControl={<RefreshControl refreshing={false} onRefresh={refreshToday} tintColor={COLORS.accent} />}
+        refreshControl={<RefreshControl refreshing={false} onRefresh={refreshAll} tintColor={COLORS.accent} />}
       >
         <View style={styles.header}>
           <View>
-            <Text style={styles.greeting}>Hi, {user?.name ?? 'there'}</Text>
+            <Text style={styles.greeting}>Hi, {user?.name ?? 'there'} 👋</Text>
             <Text style={styles.date}>{todayLabel}</Text>
           </View>
           <ConnectionBadge />
         </View>
 
-        <View style={styles.bigRingWrap}>
-          <ProgressRing size={220} strokeWidth={18} progress={consumedCalories / calorieGoal} color={RING_COLORS.calories}>
-            <Text style={styles.bigRingValue}>{Math.round(consumedCalories)}</Text>
-            <Text style={styles.bigRingLabel}>of {Math.round(calorieGoal)} cal</Text>
-          </ProgressRing>
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>🔥 Calories today</Text>
+          <View style={styles.calRow}>
+            <View>
+              <Text style={styles.calNum}>{Math.round(consumedCalories)}</Text>
+              <Text style={styles.calSub}>of {Math.round(calorieGoal)} kcal goal</Text>
+            </View>
+            <ProgressRing size={90} strokeWidth={9} progress={consumedCalories / calorieGoal} color={RING_COLORS.calories}>
+              <Text style={styles.ringPct}>{Math.round(Math.min(consumedCalories / calorieGoal, 1) * 100)}%</Text>
+            </ProgressRing>
+          </View>
+
+          <View style={styles.macrosGrid}>
+            <MacroRing
+              emoji="🥩"
+              label="Protein"
+              value={consumedProtein}
+              goal={proteinGoal}
+              color={RING_COLORS.protein}
+              trackColor={MACRO_SOFT.protein}
+            />
+            <MacroRing
+              emoji="🌾"
+              label="Carbs"
+              value={consumedCarbs}
+              goal={carbsGoal}
+              color={RING_COLORS.carbs}
+              trackColor={MACRO_SOFT.carbs}
+            />
+            <MacroRing
+              emoji="🥑"
+              label="Fats"
+              value={consumedFats}
+              goal={fatsGoal}
+              color={RING_COLORS.fats}
+              trackColor={MACRO_SOFT.fats}
+            />
+          </View>
         </View>
 
-        <View style={styles.smallRingsRow}>
-          <MacroRing label="Protein" value={consumedProtein} goal={proteinGoal} color={RING_COLORS.protein} />
-          <MacroRing label="Carbs" value={consumedCarbs} goal={carbsGoal} color={RING_COLORS.carbs} />
-          <MacroRing label="Fats" value={consumedFats} goal={fatsGoal} color={RING_COLORS.fats} />
+        <View style={styles.statsGrid}>
+          <StatCard emoji="🔥" label="Daily goal" value={`${Math.round(calorieGoal)}`} unit="kcal" />
+          <StatCard emoji="🥩" label="Protein goal" value={`${Math.round(proteinGoal)}`} unit="g" />
+          <StatCard emoji="🌾" label="Carbs goal" value={`${Math.round(carbsGoal)}`} unit="g" />
+          <StatCard emoji="🥑" label="Fats goal" value={`${Math.round(fatsGoal)}`} unit="g" />
         </View>
 
         <View style={styles.card}>
           <View style={styles.cardHeaderRow}>
-            <Text style={styles.cardTitle}>Water</Text>
+            <Text style={styles.cardTitle}>💧 Water</Text>
             <Text style={styles.cardSubtitle}>
               {Math.round(consumedWater)} / {waterGoal} ml
             </Text>
           </View>
-          <View style={styles.waterTrack}>
-            <View
-              style={[
-                styles.waterFill,
-                { width: `${Math.min((consumedWater / waterGoal) * 100, 100)}%` },
-              ]}
-            />
+          <View style={styles.track}>
+            <View style={[styles.trackFill, { width: `${Math.min((consumedWater / waterGoal) * 100, 100)}%`, backgroundColor: '#3da9ff' }]} />
           </View>
         </View>
 
         <View style={styles.card}>
           <View style={styles.cardHeaderRow}>
-            <Text style={styles.cardTitle}>Necklace battery</Text>
+            <Text style={styles.cardTitle}>🔋 Necklace battery</Text>
             <Text style={styles.cardSubtitle}>{battery?.level != null ? `${battery.level}%` : '—'}</Text>
           </View>
-          <View style={styles.waterTrack}>
-            <View
-              style={[
-                styles.waterFill,
-                { width: `${battery?.level ?? 0}%`, backgroundColor: COLORS.text },
-              ]}
-            />
+          <View style={styles.track}>
+            <View style={[styles.trackFill, { width: `${battery?.level ?? 0}%`, backgroundColor: COLORS.text }]} />
           </View>
         </View>
 
         <View style={styles.mealsSection}>
-          <Text style={styles.cardTitle}>Today's meals</Text>
+          <Text style={styles.cardTitle}>🍽️ Today's meals</Text>
           {sortedMeals.length === 0 ? (
-            <Text style={styles.emptyText}>No meals logged yet today.</Text>
+            <Text style={styles.emptyText}>No meals detected yet 🍽️</Text>
           ) : (
             sortedMeals.map((meal) => (
-              <MealListItem
+              <ExpandableMealCard
                 key={meal.timestamp}
                 meal={meal}
                 photoUri={meal.photo_filename ? api.photoUrl(meal.photo_filename) : undefined}
@@ -123,17 +152,53 @@ export default function Dashboard() {
           )}
         </View>
       </ScrollView>
+
+      <TouchableOpacity style={styles.fab} onPress={refreshAll} activeOpacity={0.85}>
+        <Text style={styles.fabText}>↻</Text>
+      </TouchableOpacity>
     </SafeAreaView>
   );
 }
 
-function MacroRing({ label, value, goal, color }: { label: string; value: number; goal: number; color: string }) {
+function MacroRing({
+  emoji,
+  label,
+  value,
+  goal,
+  color,
+  trackColor,
+}: {
+  emoji: string;
+  label: string;
+  value: number;
+  goal: number;
+  color: string;
+  trackColor: string;
+}) {
   return (
-    <View style={styles.macroRingWrap}>
-      <ProgressRing size={84} strokeWidth={8} progress={value / goal} color={color}>
-        <Text style={styles.macroValue}>{Math.round(value)}g</Text>
+    <View style={styles.macroBox}>
+      <ProgressRing size={56} strokeWidth={5} progress={value / goal} color={color} trackColor={trackColor}>
+        <Text style={[styles.macroPct, { color }]}>{Math.round(Math.min(value / goal, 1) * 100)}%</Text>
       </ProgressRing>
-      <Text style={styles.macroLabel}>{label}</Text>
+      <Text style={[styles.macroVal, { color }]}>
+        {emoji} {Math.round(value)}g
+      </Text>
+      <Text style={styles.macroName}>{label}</Text>
+      <Text style={styles.macroOf}>/ {Math.round(goal)}g</Text>
+    </View>
+  );
+}
+
+function StatCard({ emoji, label, value, unit }: { emoji: string; label: string; value: string; unit: string }) {
+  return (
+    <View style={styles.statCard}>
+      <Text style={styles.statLabel}>
+        {emoji} {label}
+      </Text>
+      <Text style={styles.statValue}>
+        {value}
+        <Text style={styles.statUnit}> {unit}</Text>
+      </Text>
     </View>
   );
 }
@@ -145,13 +210,14 @@ const styles = StyleSheet.create({
   },
   content: {
     padding: 20,
-    paddingBottom: 40,
-    gap: 20,
+    paddingBottom: 100,
+    gap: 14,
   },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
+    marginBottom: 6,
   },
   greeting: {
     fontSize: 22,
@@ -163,66 +229,120 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     marginTop: 2,
   },
-  bigRingWrap: {
-    alignItems: 'center',
-    marginVertical: 10,
+  card: {
+    backgroundColor: COLORS.card,
+    borderRadius: 20,
+    padding: 20,
   },
-  bigRingValue: {
-    fontSize: 36,
+  cardTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.textMuted,
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  calRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 14,
+  },
+  calNum: {
+    fontSize: 44,
     fontWeight: '800',
     color: COLORS.text,
+    letterSpacing: -1,
   },
-  bigRingLabel: {
+  calSub: {
     fontSize: 13,
     color: COLORS.textMuted,
     marginTop: 4,
   },
-  smallRingsRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-around',
-  },
-  macroRingWrap: {
-    alignItems: 'center',
-    gap: 8,
-  },
-  macroValue: {
+  ringPct: {
     fontSize: 13,
     fontWeight: '700',
     color: COLORS.text,
   },
-  macroLabel: {
-    fontSize: 13,
-    color: COLORS.textMuted,
+  macrosGrid: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: 18,
   },
-  card: {
-    backgroundColor: COLORS.card,
+  macroBox: {
+    alignItems: 'center',
+    flex: 1,
+  },
+  macroPct: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  macroVal: {
+    fontSize: 14,
+    fontWeight: '700',
+    marginTop: 8,
+  },
+  macroName: {
+    fontSize: 10,
+    color: COLORS.textMuted,
+    textTransform: 'uppercase',
+    letterSpacing: 0.3,
+    marginTop: 2,
+  },
+  macroOf: {
+    fontSize: 10,
+    color: '#cccccc',
+    marginTop: 1,
+  },
+  statsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  statCard: {
+    flexBasis: '47%',
+    flexGrow: 1,
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: COLORS.border,
     borderRadius: 16,
     padding: 16,
+  },
+  statLabel: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    textTransform: 'uppercase',
+    letterSpacing: 0.3,
+    marginBottom: 4,
+  },
+  statValue: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: COLORS.text,
+  },
+  statUnit: {
+    fontSize: 12,
+    color: COLORS.textMuted,
+    fontWeight: '400',
   },
   cardHeaderRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     marginBottom: 10,
   },
-  cardTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: COLORS.text,
-  },
   cardSubtitle: {
-    fontSize: 14,
+    fontSize: 13,
     color: COLORS.textMuted,
+    fontWeight: '600',
   },
-  waterTrack: {
+  track: {
     height: 10,
     borderRadius: 6,
     backgroundColor: COLORS.track,
     overflow: 'hidden',
   },
-  waterFill: {
+  trackFill: {
     height: 10,
     borderRadius: 6,
-    backgroundColor: '#3da9ff',
   },
   mealsSection: {
     gap: 4,
@@ -231,5 +351,27 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 14,
     marginTop: 8,
+    textAlign: 'center',
+  },
+  fab: {
+    position: 'absolute',
+    bottom: 24,
+    right: 24,
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: COLORS.text,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000',
+    shadowOpacity: 0.15,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 4,
+  },
+  fabText: {
+    color: '#ffffff',
+    fontSize: 22,
+    fontWeight: '700',
   },
 });

@@ -11,8 +11,14 @@ export const COLORS = {
 };
 
 export const RING_COLORS = {
-  calories: '#00c46a',
-  protein: '#3478f6',
-  carbs: '#ff9f0a',
-  fats: '#ff3b71',
+  calories: '#111111',
+  protein: '#ff6b6b',
+  carbs: '#fbbf24',
+  fats: '#6bcb77',
+};
+
+export const MACRO_SOFT = {
+  protein: '#fee2e2',
+  carbs: '#fef9c3',
+  fats: '#dcfce7',
 };
