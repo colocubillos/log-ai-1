@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>log.ai · collar Bluetooth</title>
+<style>
+  :root { --green:#00c46a; --ink:#000; --bg:#fff; --muted:#8a8a8e; --line:#ececec; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body {
+    margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+    background:var(--bg); color:var(--ink);
+    padding:24px 20px calc(24px + env(safe-area-inset-bottom));
+    max-width:520px; margin:0 auto;
+  }
+  h1 { font-size:26px; font-weight:800; letter-spacing:-0.5px; margin:8px 0 2px; }
+  h1 .dot { color:var(--green); }
+  .sub { color:var(--muted); font-size:14px; margin-bottom:24px; }
+  button {
+    width:100%; border:none; border-radius:16px; padding:18px;
+    font-size:17px; font-weight:700; color:#fff; background:var(--green);
+    transition:transform .05s ease, opacity .2s ease;
+  }
+  button:active { transform:scale(.98); }
+  button:disabled { opacity:.4; }
+  button.secondary { background:#111; margin-top:12px; }
+  .status {
+    display:flex; align-items:center; gap:10px; margin:22px 0;
+    font-size:15px; font-weight:600;
+  }
+  .status .led { width:12px; height:12px; border-radius:50%; background:#d0d0d5; flex:none; }
+  .status.on .led  { background:var(--green); box-shadow:0 0 0 4px rgba(0,196,106,.18); }
+  .status.err .led { background:#ff3b30; }
+  .card {
+    border:1px solid var(--line); border-radius:20px; padding:18px; margin-top:18px;
+  }
+  .card img { width:100%; border-radius:12px; display:block; background:#f4f4f6; }
+  .dish { font-size:19px; font-weight:800; margin:14px 0 4px; }
+  .kcal { color:var(--green); font-weight:800; }
+  .macros { display:flex; gap:10px; margin-top:12px; }
+  .macro { flex:1; text-align:center; border:1px solid var(--line); border-radius:12px; padding:10px 4px; }
+  .macro b { display:block; font-size:17px; }
+  .macro span { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.5px; }
+  .meta { color:var(--muted); font-size:13px; margin-top:16px; text-align:center; }
+  .hidden { display:none; }
+  .banner {
+    background:#fff7ed; border:1px solid #fed7aa; color:#9a3412;
+    padding:14px 16px; border-radius:14px; font-size:14px; line-height:1.5; margin-bottom:20px;
+  }
+  .banner a { color:#9a3412; font-weight:700; }
+</style>
+</head>
+<body>
+  <h1>log<span class="dot">.</span>ai</h1>
+  <div class="sub">Collar por Bluetooth</div>
+
+  <div id="needBluefy" class="banner hidden">
+    Este iPhone no permite Bluetooth en el navegador normal. Abre esta página en la app
+    <b>Bluefy</b> (gratis en la App Store) para conectar el collar.
+  </div>
+
+  <button id="connectBtn">Conectar collar</button>
+  <button id="dashBtn" class="secondary">Ver dashboard completo</button>
+
+  <div id="status" class="status"><span class="led"></span><span id="statusText">Sin conectar</span></div>
+
+  <div id="result" class="card hidden">
+    <img id="shot" alt="última foto" />
+    <div id="foodBox" class="hidden">
+      <div class="dish" id="dish"></div>
+      <div class="kcal" id="kcal"></div>
+      <div class="macros">
+        <div class="macro"><b id="mP">–</b><span>Proteína</span></div>
+        <div class="macro"><b id="mC">–</b><span>Carbs</span></div>
+        <div class="macro"><b id="mF">–</b><span>Grasas</span></div>
+      </div>
+    </div>
+    <div id="noFood" class="dish hidden" style="color:var(--muted)">Sin comida en esta foto</div>
+    <div class="meta" id="meta"></div>
+  </div>
+
+<script>
+const SERVICE_UUID = "4a8f0001-2c3d-4e5f-8a9b-1c2d3e4f5a6b";
+const CONTROL_UUID = "4a8f0002-2c3d-4e5f-8a9b-1c2d3e4f5a6b";
+const DATA_UUID    = "4a8f0003-2c3d-4e5f-8a9b-1c2d3e4f5a6b";
+
+const $ = id => document.getElementById(id);
+let device, controlChar, dataChar;
+let expected = 0, buf = null, offset = 0;
+let photoCount = 0;
+let wakeLock = null;
+
+function setStatus(text, cls) {
+  $("statusText").textContent = text;
+  $("status").className = "status" + (cls ? " " + cls : "");
+}
+
+async function keepAwake() {
+  try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+
+if (!navigator.bluetooth) $("needBluefy").classList.remove("hidden");
+
+$("dashBtn").onclick = () => { location.href = "/"; };
+
+$("connectBtn").onclick = async () => {
+  if (!navigator.bluetooth) { $("needBluefy").classList.remove("hidden"); return; }
+  try {
+    setStatus("Buscando collar…");
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE_UUID] }],
+      optionalServices: [SERVICE_UUID]
+    });
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+
+    setStatus("Conectando…");
+    const server  = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    controlChar   = await service.getCharacteristic(CONTROL_UUID);
+    dataChar      = await service.getCharacteristic(DATA_UUID);
+
+    await controlChar.startNotifications();
+    controlChar.addEventListener("characteristicvaluechanged", onControl);
+    await dataChar.startNotifications();
+    dataChar.addEventListener("characteristicvaluechanged", onData);
+
+    // Tell the collar to start streaming photos.
+    await controlChar.writeValue(Uint8Array.of(0x01));
+
+    keepAwake();
+    setStatus("Conectado · esperando primera foto…", "on");
+    $("connectBtn").textContent = "Reconectar";
+  } catch (e) {
+    console.error(e);
+    setStatus("Error: " + (e.message || e), "err");
+  }
+};
+
+// CONTROL notification = 4-byte little-endian size of the JPEG about to arrive.
+function onControl(evt) {
+  const dv = evt.target.value;
+  if (dv.byteLength < 4) return;
+  expected = dv.getUint32(0, true);
+  buf = new Uint8Array(expected);
+  offset = 0;
+  setStatus("Recibiendo foto… (" + Math.round(expected / 1024) + " KB)", "on");
+}
+
+// DATA notifications = the JPEG bytes, in order.
+function onData(evt) {
+  if (!buf) return;
+  const v = evt.target.value;
+  const chunk = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (offset + chunk.length > expected) return; // stray chunk, ignore
+  buf.set(chunk, offset);
+  offset += chunk.length;
+  if (offset >= expected) {
+    const jpeg = buf;
+    buf = null;
+    uploadPhoto(jpeg);
+  }
+}
+
+async function uploadPhoto(bytes) {
+  photoCount++;
+  const blob = new Blob([bytes], { type: "image/jpeg" });
+  $("shot").src = URL.createObjectURL(blob);
+  $("result").classList.remove("hidden");
+  setStatus("Analizando con IA…", "on");
+
+  try {
+    const fd = new FormData();
+    fd.append("photo", blob, "photo.jpg");
+    const res  = await fetch("/upload", { method: "POST", body: fd });
+    const data = await res.json();
+    renderResult(data);
+  } catch (e) {
+    setStatus("Error al subir: " + (e.message || e), "err");
+  }
+}
+
+function renderResult(data) {
+  // /upload returns: {status:"saved"|"updated", meal:{data:{dish_name,calories,...}}}
+  //              or  {status:"no_food"|"duplicate"}  or {error:"..."}
+  const status = data && data.status;
+  const meal = data && data.meal && data.meal.data ? data.meal.data : null;
+  const food = (status === "saved" || status === "updated") && meal;
+
+  $("foodBox").classList.toggle("hidden", !food);
+  $("noFood").classList.toggle("hidden", !!food);
+
+  if (food) {
+    $("dish").textContent = meal.dish_name || "Comida detectada";
+    $("kcal").textContent = (meal.calories != null ? Math.round(meal.calories) : "?") + " kcal";
+    $("mP").textContent = fmt(meal.protein_g) + "g";
+    $("mC").textContent = fmt(meal.carbs_g)   + "g";
+    $("mF").textContent = fmt(meal.fats_g)    + "g";
+  } else {
+    $("noFood").textContent =
+      data && data.error     ? "Error del servidor" :
+      status === "duplicate" ? "Ya registrado hace un momento" :
+                               "Sin comida en esta foto";
+  }
+  $("meta").textContent = photoCount + " foto" + (photoCount === 1 ? "" : "s") + " enviada" + (photoCount === 1 ? "" : "s") + " · esperando la siguiente…";
+  setStatus("Conectado · foto procesada ✓", "on");
+}
+
+const fmt = n => (n == null || isNaN(n)) ? "–" : Math.round(n);
+
+function onDisconnected() {
+  setStatus("Collar desconectado — toca Reconectar", "err");
+  $("connectBtn").textContent = "Reconectar";
+}
+</script>
+</body>
+</html>

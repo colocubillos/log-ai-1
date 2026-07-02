@@ -297,6 +297,12 @@ def get_scope():
 def dashboard():
     return send_file(os.path.join(os.path.dirname(__file__), "dashboard.html"))
 
+@app.route("/ble")
+def ble_relay():
+    # Web Bluetooth relay page — opened in the Bluefy browser on iPhone.
+    # Connects to the collar over BLE and forwards photos to /upload.
+    return send_file(os.path.join(os.path.dirname(__file__), "ble.html"))
+
 capture_requested = False
 
 @app.route("/capture", methods=["POST"])
