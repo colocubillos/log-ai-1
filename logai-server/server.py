@@ -32,6 +32,14 @@ last_upload_bytes = None
 # Closed system — exactly these two accounts, no open registration.
 FIXED_USERS = {"colo": "1234", "rishi": "1234"}
 
+# Each necklace carries a fixed device key so its uploads land in the right
+# account. This is independent of app/dashboard login tokens (which rotate on
+# every login), so the collar keeps posting to its owner no matter what.
+DEVICE_KEYS = {
+    "colo-necklace-7f3a9c2e": "colo",
+    "rishi-necklace-2b8e4d1a": "rishi",
+}
+
 # Per-user state, keyed by username. Meals persist inside users.json; photos and
 # dedup state are in-memory only (mirrors how the global photo_store already behaves).
 users = {}
@@ -285,6 +293,8 @@ def get_scope():
     """
     token = get_auth_token()
     user = find_user_by_token(token) if token else None
+    if user is None and token and token in DEVICE_KEYS:
+        user = users.get(DEVICE_KEYS[token])  # necklace posting on behalf of its owner
     if user is not None:
         username = user["username"]
         if username not in last_detection_by_user:

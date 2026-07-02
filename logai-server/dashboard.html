@@ -45,6 +45,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 .num-input{background:white;border:2px solid #eee;border-radius:16px;padding:20px 24px;margin-bottom:12px}
 .num-input label{font-size:12px;font-weight:600;color:#999;text-transform:uppercase;letter-spacing:0.5px;display:block;margin-bottom:8px}
 .num-input input{font-size:28px;font-weight:700;border:none;outline:none;width:100%;color:#111}
+/* LOGIN */
+.login-wrap{max-width:400px;margin:0 auto;padding:70px 24px}
+.login-wrap h2{font-size:26px;font-weight:700;margin:8px 0 24px;letter-spacing:-0.5px}
+.login-field{background:white;border:2px solid #eee;border-radius:14px;padding:14px 18px;margin-bottom:12px}
+.login-field label{font-size:11px;font-weight:600;color:#999;text-transform:uppercase;letter-spacing:0.5px;display:block;margin-bottom:6px}
+.login-field input{font-size:17px;font-weight:600;border:none;outline:none;width:100%;color:#111;background:transparent}
+.login-err{color:#e5484d;font-size:14px;margin-top:10px;min-height:18px}
+.login-hint{color:#bbb;font-size:12px;margin-top:16px;text-align:center}
+.logout-link{background:none;border:none;color:#ccc;font-size:12px;cursor:pointer;margin-top:16px;text-decoration:underline;display:block;text-align:center;width:100%}
 /* DASHBOARD */
 .dash{max-width:480px;margin:0 auto;padding:24px}
 .dash-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px}
@@ -96,7 +105,24 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 </head>
 <body>
 
-<div class="screen active" id="screen-onboard">
+<div class="screen active" id="screen-login">
+<div class="login-wrap">
+  <div class="logo">log<span>.ai</span></div>
+  <h2>Sign in</h2>
+  <div class="login-field">
+    <label>Username</label>
+    <input id="login-user" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="colo">
+  </div>
+  <div class="login-field">
+    <label>Password</label>
+    <input id="login-pass" type="password" placeholder="••••" onkeydown="if(event.key==='Enter')doLogin()">
+  </div>
+  <button class="btn" onclick="doLogin()">Sign in →</button>
+  <div class="login-err" id="login-err"></div>
+</div>
+</div>
+
+<div class="screen" id="screen-onboard">
 <div class="onboard">
   <div class="logo">log<span>.ai</span></div>
   <div class="progress">
@@ -263,7 +289,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
     <div class="card-title">Today's meals</div>
     <div id="d-meals"><div class="no-meals">No meals detected yet 🍽️</div></div>
   </div>
-  <button class="reset-btn" onclick="resetProfile()">Reset profile</button>
+  <button class="logout-link" onclick="logout()">Log out</button>
 </div>
 <button class="fab" onclick="loadData()">↻</button>
 </div>
@@ -272,6 +298,46 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 let profile={}, goals={};
 let weightUnit='lbs', heightUnit='ft';
 let selFt=5, selIn=8;
+let token=null, onboarded=false;
+
+const GOAL_MAP={lose:'lose_weight',gain:'gain_muscle',maintain:'maintain',health:'improve_health'};
+const ACT_MAP={sedentary:'sedentary',light:'light',moderate:'moderate',very:'very_active'};
+
+function showScreen(id){
+  document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+}
+
+async function doLogin(){
+  const u=document.getElementById('login-user').value.trim().toLowerCase();
+  const p=document.getElementById('login-pass').value;
+  const errEl=document.getElementById('login-err');
+  errEl.textContent='';
+  try{
+    const res=await fetch(`${BASE_URL}/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});
+    if(!res.ok){ errEl.textContent='Invalid username or password'; return; }
+    const data=await res.json();
+    token=data.token;
+    onboarded=!!(data.user && data.user.onboarded);
+    localStorage.setItem('logai_token',token);
+    localStorage.setItem('logai_onboarded',onboarded?'1':'');
+    if(onboarded){ setGoalsFromUser(data.user); showDash(); }
+    else { showScreen('screen-onboard'); }
+  }catch(e){ errEl.textContent='Connection error'; }
+}
+
+function setGoalsFromUser(u){
+  if(!u) return;
+  goals={calories:u.calorie_goal, protein:u.protein_goal_g, carbs:u.carbs_goal_g, fats:u.fats_goal_g};
+}
+
+function logout(){
+  token=null; onboarded=false;
+  localStorage.removeItem('logai_token');
+  localStorage.removeItem('logai_onboarded');
+  document.getElementById('login-pass').value='';
+  showScreen('screen-login');
+}
 
 // Drum picker setup
 function buildDrum(id, items, selected) {
@@ -425,17 +491,36 @@ function applyGoals() {
   document.getElementById('s-fat').innerHTML = goals.fats+'<span class="scard-unit"> g</span>';
 }
 
-function finish() {
-  goals = calcGoals();
-  localStorage.setItem('logai_profile', JSON.stringify(profile));
-  localStorage.setItem('logai_goals', JSON.stringify(goals));
-  showDash();
+async function finish() {
+  const payload = {
+    goal: GOAL_MAP[profile.goal] || 'maintain',
+    age: profile.age,
+    weight_kg: profile.weight_kg,
+    height_cm: profile.height_cm,
+    sex: profile.sex || 'female',
+    activity_level: ACT_MAP[profile.activity] || 'light',
+  };
+  const btn = document.querySelector('#s4 .btn');
+  if(btn){ btn.textContent='Calculating your goals…'; btn.disabled=true; }
+  try {
+    const res = await fetch(`${BASE_URL}/profile`, {
+      method:'POST',
+      headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if(data.user){ onboarded=true; localStorage.setItem('logai_onboarded','1'); setGoalsFromUser(data.user); }
+    showDash();
+  } catch(e) {
+    console.error(e);
+  } finally {
+    if(btn){ btn.textContent="Let's go 🚀"; btn.disabled=false; }
+  }
 }
 
 function showDash() {
   applyGoals();
-  document.getElementById('screen-onboard').classList.remove('active');
-  document.getElementById('screen-dash').classList.add('active');
+  showScreen('screen-dash');
   document.getElementById('dash-date').textContent = new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'});
   loadData();
 }
@@ -450,8 +535,16 @@ const BASE_URL = 'https://log-ai-1-production.up.railway.app';
 
 async function loadData() {
   try {
-    const res = await fetch(`${BASE_URL}/today`);
+    const res = await fetch(`${BASE_URL}/today`, token ? {headers:{'Authorization':'Bearer '+token}} : {});
     const data = await res.json();
+    if(token && !data.user){ logout(); return; }  // token no longer valid -> back to login
+    if(data.goals){
+      goals={calories:data.goals.calorie_goal, protein:data.goals.protein_goal_g, carbs:data.goals.carbs_goal_g, fats:data.goals.fats_goal_g};
+      applyGoals();
+    }
+    if(data.user && data.user.name){
+      document.getElementById('dash-date').textContent = data.user.name + ' · ' + new Date().toLocaleDateString('en-US',{month:'short',day:'numeric'});
+    }
     document.getElementById('d-cal').textContent = data.total_calories;
     document.getElementById('d-prot').textContent = data.total_protein_g+'g';
     document.getElementById('d-carb').textContent = data.total_carbs_g+'g';
@@ -513,14 +606,14 @@ function resetProfile() {
 
 // Init
 initDrums();
-const sp = localStorage.getItem('logai_profile');
-const sg = localStorage.getItem('logai_goals');
-if(sp && sg) {
-  profile = JSON.parse(sp);
-  goals = JSON.parse(sg);
-  showDash();
+token = localStorage.getItem('logai_token');
+onboarded = localStorage.getItem('logai_onboarded')==='1';
+if(token){
+  if(onboarded) showDash();
+  else showScreen('screen-onboard');
 }
-setInterval(loadData, 10000);
+// else: the login screen is active by default
+setInterval(()=>{ if(token && document.getElementById('screen-dash').classList.contains('active')) loadData(); }, 10000);
 </script>
 </body>
 </html>
