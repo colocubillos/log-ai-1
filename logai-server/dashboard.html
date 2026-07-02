@@ -111,11 +111,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
   <h2>Sign in</h2>
   <div class="login-field">
     <label>Username</label>
-    <input id="login-user" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="colo">
+    <input id="login-user" autocapitalize="none" autocorrect="off" spellcheck="false">
   </div>
   <div class="login-field">
     <label>Password</label>
-    <input id="login-pass" type="password" placeholder="••••" onkeydown="if(event.key==='Enter')doLogin()">
+    <input id="login-pass" type="password" onkeydown="if(event.key==='Enter')doLogin()">
   </div>
   <button class="btn" onclick="doLogin()">Sign in →</button>
   <div class="login-err" id="login-err"></div>
@@ -150,12 +150,12 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
     <h2>Your body</h2>
     <div class="num-input">
       <label>Age</label>
-      <input type="number" id="inp-age" placeholder="20" min="10" max="100">
+      <input type="number" id="inp-age" min="10" max="100">
     </div>
     <div class="num-input">
       <label>Weight</label>
       <div style="display:flex;align-items:center;gap:12px">
-        <input type="number" id="inp-weight" placeholder="124" style="font-size:28px;font-weight:700;border:none;outline:none;flex:1;color:#111">
+        <input type="number" id="inp-weight" style="font-size:28px;font-weight:700;border:none;outline:none;flex:1;color:#111">
         <div class="unit-toggle">
           <button class="unit-btn active" id="lbs-btn" onclick="setWeightUnit('lbs')">lbs</button>
           <button class="unit-btn" id="kg-btn" onclick="setWeightUnit('kg')">kg</button>
@@ -185,7 +185,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
     <div id="height-cm" style="display:none">
       <div class="num-input">
         <label>Height (cm)</label>
-        <input type="number" id="inp-cm" placeholder="172" min="100" max="250">
+        <input type="number" id="inp-cm" min="100" max="250">
       </div>
     </div>
     <button class="btn" onclick="go(3)">Continue →</button>
