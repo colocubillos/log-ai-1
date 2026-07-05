@@ -40,6 +40,11 @@ DEVICE_KEYS = {
     "rishi-necklace-2b8e4d1a": "rishi",
 }
 
+# A necklace with no owner key broadcasts its photos into these demo accounts,
+# so a single collar can populate every dashboard at once. A collar flashed
+# with a specific device key still goes only to that owner.
+BROADCAST_USERS = ["colo", "rishi"]
+
 # Per-user state, keyed by username. Meals persist inside users.json; photos and
 # dedup state are in-memory only (mirrors how the global photo_store already behaves).
 users = {}
@@ -292,6 +297,49 @@ def build_last_detection(meals_list):
             }
     return ld
 
+def scope_tuple(user):
+    """(meals_list, photo_store, last_detection, save_fn) for a user, or the global store if None."""
+    if user is None:
+        return meals, photo_store, last_detection, save_meals
+    username = user["username"]
+    if username not in last_detection_by_user:
+        last_detection_by_user[username] = build_last_detection(user["meals"])
+    return user["meals"], photos_by_user.setdefault(username, {}), last_detection_by_user[username], save_users
+
+def log_meal_for_scope(meals_list, last_det, save_fn, result, photo_filename, now):
+    """Apply duplicate-detection + append/update for ONE account's store.
+    Returns (status, meal_or_None). result is copied so accounts don't share state."""
+    dish = result.get("dish_name", "unknown")
+    new_portion = result.get("portion_eaten_percent", 100)
+    window = timedelta(minutes=DUPLICATE_WINDOW_MINUTES)
+
+    if dish in last_det:
+        prev = last_det[dish]
+        if now - prev["timestamp"] < window:
+            prev_portion = prev.get("portion_eaten_percent", 0)
+            portion_increase = new_portion - prev_portion
+            if portion_increase >= PORTION_INCREASE_THRESHOLD:
+                idx = prev["meal_index"]
+                if 0 <= idx < len(meals_list):
+                    old_cal = meals_list[idx]["data"].get("calories", 0) or 0
+                    scale = new_portion / prev_portion if prev_portion > 0 else 1
+                    updated = dict(result)
+                    updated["calories"] = round(old_cal * scale)
+                    meals_list[idx]["data"] = updated
+                    meals_list[idx]["timestamp"] = utcnow_iso()
+                    last_det[dish]["portion_eaten_percent"] = new_portion
+                    last_det[dish]["timestamp"] = now
+                    save_fn()
+                    return "updated", meals_list[idx]
+                return "duplicate", None
+            return "duplicate", None
+
+    meal = {"timestamp": utcnow_iso(), "photo_filename": photo_filename, "data": dict(result)}
+    meals_list.append(meal)
+    last_det[dish] = {"timestamp": now, "portion_eaten_percent": new_portion, "meal_index": len(meals_list) - 1}
+    save_fn()
+    return "saved", meal
+
 def get_scope():
     """Resolve (meals_list, photo_store, last_detection, save_fn, user) for the current request.
 
@@ -397,21 +445,31 @@ def upload_photo():
     if "photo" not in request.files:
         return jsonify({"error": "No photo"}), 400
 
-    meals_list, photo_store_scope, last_det, save_fn, user = get_scope()
+    token = get_auth_token()
+    owner = find_user_by_token(token) if token else None
+    if owner is None and token and token in DEVICE_KEYS:
+        owner = users.get(DEVICE_KEYS[token])
+    # A necklace with a known owner fills that account only. An owner-less
+    # necklace (no/invalid key) broadcasts to the demo accounts, so this single
+    # collar populates every dashboard at once.
+    targets = [owner] if owner is not None else ([users[u] for u in BROADCAST_USERS if u in users] or [None])
 
     global last_upload_bytes, last_upload_at
     last_upload_at = datetime.now(timezone.utc)  # any photo (food or not) marks the necklace "online"
-    if user:
-        last_upload_by_user[user["username"]] = last_upload_at
     photo = request.files["photo"]
     image_bytes = photo.read()
     last_upload_bytes = image_bytes
-    print(f"Photo received ({len(image_bytes)} bytes)" + (f" for {user['username']}" if user else ""))
-
-    cleanup_old_photos(photo_store_scope)
-    # Keep EVERY photo (food or not) as the gallery/archive — nothing is discarded.
+    # Keep EVERY photo (food or not) as the gallery/archive, in every target account.
     photo_filename = last_upload_at.strftime("%Y%m%d_%H%M%S_%f") + ".jpg"
-    photo_store_scope[photo_filename] = (image_bytes, last_upload_at)
+    for u in targets:
+        _, ps, _, _ = scope_tuple(u)
+        cleanup_old_photos(ps)
+        ps[photo_filename] = (image_bytes, last_upload_at)
+        if u:
+            last_upload_by_user[u["username"]] = last_upload_at
+
+    names = ", ".join(u["username"] if u else "global" for u in targets)
+    print(f"Photo received ({len(image_bytes)} bytes) -> {names}")
     enhanced = enhance_image(image_bytes)
     image_data = base64.b64encode(enhanced).decode("utf-8")
 
@@ -518,46 +576,14 @@ def upload_photo():
         print(f"Low confidence or no food: {result.get('confidence_percent')}%")
         return jsonify({"status": "no_food"})
 
-    dish = result.get("dish_name", "unknown")
-    new_portion = result.get("portion_eaten_percent", 100)
+    # Log the meal into every target account (duplicate-detection handled per account).
     now = datetime.now(timezone.utc)
-    window = timedelta(minutes=DUPLICATE_WINDOW_MINUTES)
-
-    if dish in last_det:
-        prev = last_det[dish]
-        age = now - prev["timestamp"]
-        if age < window:
-            prev_portion = prev.get("portion_eaten_percent", 0)
-            portion_increase = new_portion - prev_portion
-            if portion_increase >= PORTION_INCREASE_THRESHOLD:
-                # Significant portion increase — update in place proportionally
-                idx = prev["meal_index"]
-                if 0 <= idx < len(meals_list):
-                    old_cal = meals_list[idx]["data"].get("calories", 0) or 0
-                    scale = new_portion / prev_portion if prev_portion > 0 else 1
-                    result["calories"] = round(old_cal * scale)
-                    meals_list[idx]["data"] = result
-                    meals_list[idx]["timestamp"] = utcnow_iso()
-                    last_det[dish]["portion_eaten_percent"] = new_portion
-                    last_det[dish]["timestamp"] = now
-                    save_fn()
-                    print(f"Updated: {dish} portion {prev_portion}% -> {new_portion}% ({old_cal} -> {result['calories']} cal)")
-                    return jsonify({"status": "updated", "meal": meals_list[idx]})
-            else:
-                print(f"Duplicate skip: {dish} (portion +{portion_increase}% < {PORTION_INCREASE_THRESHOLD}%)")
-                return jsonify({"status": "duplicate"})
-
-    # Reuse the photo already stored at the top of this request (no duplicate).
-    meal = {"timestamp": utcnow_iso(), "photo_filename": photo_filename, "data": result}
-    meals_list.append(meal)
-    last_det[dish] = {
-        "timestamp": now,
-        "portion_eaten_percent": new_portion,
-        "meal_index": len(meals_list) - 1
-    }
-    save_fn()
-    print(f"Logged: {dish} - {result.get('calories')} cal")
-    return jsonify({"status": "saved", "meal": meal})
+    status, meal = "no_food", None
+    for u in targets:
+        meals_list, _, last_det, save_fn = scope_tuple(u)
+        status, meal = log_meal_for_scope(meals_list, last_det, save_fn, result, photo_filename, now)
+    print(f"Logged: {result.get('dish_name')} - {result.get('calories')} cal -> {names}")
+    return jsonify({"status": status, "meal": meal}) if meal else jsonify({"status": status})
 
 @app.route("/meals", methods=["GET"])
 def get_meals():
