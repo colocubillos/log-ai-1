@@ -105,6 +105,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 .expand-item{text-align:center;background:white;border-radius:10px;padding:8px 4px}
 .expand-val{font-size:13px;font-weight:700}
 .expand-lbl{font-size:10px;color:#999;text-transform:uppercase;letter-spacing:0.3px;margin-top:2px}
+.gallery-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.gallery-grid img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px;background:#f0f0f0;cursor:pointer}
+.gallery-count{font-size:12px;color:#ccc;font-weight:400;margin-left:6px}
 </style>
 </head>
 <body>
@@ -296,6 +299,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
   <div class="card">
     <div class="card-title">Today's meals</div>
     <div id="d-meals"><div class="no-meals">No meals detected yet 🍽️</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">All photos<span class="gallery-count" id="d-gallery-count"></span></div>
+    <div class="gallery-grid" id="d-gallery"><div class="no-meals">No photos yet 📷</div></div>
   </div>
   <button class="logout-link" onclick="logout()">Log out</button>
 </div>
@@ -566,6 +574,7 @@ async function loadData() {
     const data = await res.json();
     if(token && !data.user){ logout(); return; }  // token no longer valid -> back to login
     updateNecklaceStatus(data.last_upload_seconds_ago);
+    loadGallery();
     if(data.goals){
       goals={calories:data.goals.calorie_goal, protein:data.goals.protein_goal_g, carbs:data.goals.carbs_goal_g, fats:data.goals.fats_goal_g};
       applyGoals();
@@ -592,8 +601,9 @@ async function loadData() {
       mealsEl.innerHTML=[...data.meals].reverse().map((m,i)=>{
         const t=new Date(m.timestamp).toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
         const d=m.data;
+        const tq = token ? ('?t='+encodeURIComponent(token)) : '';
         const thumb = m.photo_filename
-          ? `<img class="meal-thumb" src="${BASE_URL}/photos/${m.photo_filename}" alt="${d.dish_name}" loading="lazy">`
+          ? `<img class="meal-thumb" src="${BASE_URL}/photos/${m.photo_filename}${tq}" alt="${d.dish_name}" loading="lazy">`
           : `<div class="meal-thumb-ph">🍽️</div>`;
         const portionTag = d.portion_size ? ` · ${d.portion_size}` : '';
         return `<div class="meal-card">
@@ -624,6 +634,26 @@ async function loadData() {
 function toggleExpand(i) {
   const el = document.getElementById('exp-'+i);
   if(el) el.classList.toggle('open');
+}
+
+async function loadGallery() {
+  try {
+    const res = await fetch(`${BASE_URL}/photos`, token ? {headers:{'Authorization':'Bearer '+token}} : {});
+    const files = await res.json();
+    const el = document.getElementById('d-gallery');
+    const countEl = document.getElementById('d-gallery-count');
+    if(!Array.isArray(files) || !files.length){
+      el.innerHTML = '<div class="no-meals">No photos yet 📷</div>';
+      if(countEl) countEl.textContent = '';
+      return;
+    }
+    if(countEl) countEl.textContent = files.length + ' total';
+    const q = token ? ('?t='+encodeURIComponent(token)) : '';
+    const recent = files.slice(-60).reverse();  // newest first, cap for performance
+    el.innerHTML = recent.map(fn =>
+      `<img loading="lazy" src="${BASE_URL}/photos/${fn}${q}" onclick="window.open('${BASE_URL}/photos/${fn}${q}','_blank')">`
+    ).join('');
+  } catch(e){ console.error(e); }
 }
 
 function resetProfile() {

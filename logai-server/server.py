@@ -263,6 +263,11 @@ def get_auth_token():
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
+    # Also accept the token as a ?t= query param, so <img src> tags (which can't
+    # send an Authorization header) can still load a user's private photos.
+    q = request.args.get("t") or request.args.get("token")
+    if q:
+        return q.strip()
     return auth.strip() or None
 
 def find_user_by_token(token):
@@ -404,6 +409,9 @@ def upload_photo():
     print(f"Photo received ({len(image_bytes)} bytes)" + (f" for {user['username']}" if user else ""))
 
     cleanup_old_photos(photo_store_scope)
+    # Keep EVERY photo (food or not) as the gallery/archive — nothing is discarded.
+    photo_filename = last_upload_at.strftime("%Y%m%d_%H%M%S_%f") + ".jpg"
+    photo_store_scope[photo_filename] = (image_bytes, last_upload_at)
     enhanced = enhance_image(image_bytes)
     image_data = base64.b64encode(enhanced).decode("utf-8")
 
@@ -539,11 +547,8 @@ def upload_photo():
                 print(f"Duplicate skip: {dish} (portion +{portion_increase}% < {PORTION_INCREASE_THRESHOLD}%)")
                 return jsonify({"status": "duplicate"})
 
-    ts = now.strftime("%Y%m%d_%H%M%S")
-    filename = f"{ts}_{clean_dish_name(dish)}.jpg"
-    photo_store_scope[filename] = (image_bytes, now)
-
-    meal = {"timestamp": utcnow_iso(), "photo_filename": filename, "data": result}
+    # Reuse the photo already stored at the top of this request (no duplicate).
+    meal = {"timestamp": utcnow_iso(), "photo_filename": photo_filename, "data": result}
     meals_list.append(meal)
     last_det[dish] = {
         "timestamp": now,
