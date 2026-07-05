@@ -440,6 +440,108 @@ def update_profile():
     save_users()
     return jsonify({"user": public_user(user)})
 
+# Lower = catches more food (fewer misses). The gallery + manual-add cover the rest.
+CONFIDENCE_MIN = 55
+
+FOOD_SYSTEM = (
+    "You are an expert nutrition AI that recognizes packaged food brands worldwide — "
+    "including local/regional brands in any country, not only US ones. You always respond "
+    "with valid JSON only: concrete integer values, no ranges, no vague words. "
+    "Report only what you can actually see."
+)
+
+FOOD_PROMPT = (
+    "This photo is from a chest-worn camera looking at the food in front of the person. "
+    "Identify what they are eating or drinking and give accurate nutrition for the portion "
+    "that is actually visible.\n\n"
+    "HOW TO ANALYZE:\n"
+    "1) PACKAGING FIRST: look for any wrapper, bottle, can, box, cup, or label — even partly "
+    "visible. Read the brand and product name. If the text is unclear, use the colors, logo, and "
+    "package shape to identify the product. When you recognize a specific product, use that "
+    "product's real nutrition facts for the amount shown.\n"
+    "2) NO PACKAGING: identify the dish and estimate the portion by comparing it to the plate, "
+    "hand, or utensils in the frame. Note the preparation (grilled vs fried, with or without sauce).\n"
+    "3) PORTION: judge how much is really there and how much is left (full, half, almost done). "
+    "Count calories only for the visible portion, not a whole package or a default serving.\n"
+    "4) The camera angle is from the chest (above/side), not a clean product shot — judge the real "
+    "amount in front of the person. Report only what you can see with reasonable confidence; if it "
+    "truly isn't food, set food_detected to false.\n\n"
+    "Return ONLY this JSON, nothing else:\n"
+    "{\n"
+    '  "food_detected": true or false,\n'
+    '  "dish_name": "brand + product if packaged, otherwise a specific descriptive name",\n'
+    '  "brand": "brand name or null",\n'
+    '  "calories": integer,\n'
+    '  "protein_g": integer,\n'
+    '  "carbs_g": integer,\n'
+    '  "fats_g": integer,\n'
+    '  "fiber_g": integer,\n'
+    '  "sugar_g": integer,\n'
+    '  "sodium_mg": integer,\n'
+    '  "water_ml": integer ml if a drink else 0,\n'
+    '  "portion_size": "short description of what is visible",\n'
+    '  "portion_eaten_percent": 0-100,\n'
+    '  "servings": number of servings visible,\n'
+    '  "is_liquid": true only for a drinkable beverage,\n'
+    '  "confidence_percent": integer,\n'
+    '  "detection_method": "packaged_brand" or "visual_estimate"\n'
+    "}"
+)
+
+def run_food_analysis(image_bytes):
+    """gpt-4o detailed food analysis using FOOD_PROMPT. Returns parsed dict or None."""
+    enhanced = enhance_image(image_bytes)
+    image_data = base64.b64encode(enhanced).decode("utf-8")
+    resp = client.chat.completions.create(
+        model="gpt-4o",
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": FOOD_SYSTEM},
+            {"role": "user", "content": [
+                {"type": "text", "text": FOOD_PROMPT},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "high"}}
+            ]}
+        ],
+        max_tokens=600
+    )
+    log_tokens("step2", resp.usage)
+    content = resp.choices[0].message.content.strip()
+    print(f"GPT analysis: {content}")
+    if content.startswith("```"):
+        content = content.split("```")[1]
+        if content.startswith("json"):
+            content = content[4:]
+        content = content.strip()
+    try:
+        return json.loads(content)
+    except Exception:
+        return None
+
+def analyze_food(image_bytes, skip_food_check=False):
+    """Two-step analysis: a cheap gpt-4o-mini food check, then the detailed gpt-4o
+    pass. Returns the parsed result dict, or None if there is no food. Set
+    skip_food_check=True (manual add) to force the detailed pass."""
+    if not skip_food_check:
+        enhanced = enhance_image(image_bytes)
+        image_data = base64.b64encode(enhanced).decode("utf-8")
+        step1 = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Is there any food or drink visible in this image? Reply only: YES or NO"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "low"}}
+                ]
+            }],
+            max_tokens=5
+        )
+        log_tokens("step1", step1.usage)
+        answer = step1.choices[0].message.content.strip().upper()
+        print(f"Step1 food check: {answer}")
+        if "YES" not in answer:
+            return None
+    return run_food_analysis(image_bytes)
+
 @app.route("/upload", methods=["POST"])
 def upload_photo():
     if "photo" not in request.files:
@@ -470,121 +572,14 @@ def upload_photo():
 
     names = ", ".join(u["username"] if u else "global" for u in targets)
     print(f"Photo received ({len(image_bytes)} bytes) -> {names}")
-    enhanced = enhance_image(image_bytes)
-    image_data = base64.b64encode(enhanced).decode("utf-8")
-
-    # STEP 1 — quick YES/NO check with gpt-4o-mini (cheap)
     try:
-        step1 = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": (
-                        "This photo is from a camera worn on a person's chest, facing forward at what's "
-                        "in front of them. Decide if this person is EATING or DRINKING right now. "
-                        "Answer YES only if there is food or a drink they are actually having — on a "
-                        "plate, bowl, tray, cup, or wrapper directly in front of them, held in a hand, "
-                        "or being brought toward the mouth (a meal or snack in progress). "
-                        "Answer NO if food is only in the background, on a store shelf, in a fridge, on "
-                        "a screen/phone, in an ad, or otherwise not being eaten. Reply only: YES or NO"
-                    )},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "low"}}
-                ]
-            }],
-            max_tokens=5
-        )
-        log_tokens("step1", step1.usage)
-        answer = step1.choices[0].message.content.strip().upper()
-        print(f"Step1 food check: {answer}")
+        result = analyze_food(image_bytes)
     except Exception as e:
-        print(f"Step1 error: {e}")
+        print(f"Analysis error: {e}")
         return jsonify({"error": str(e)}), 500
 
-    if "YES" not in answer:
-        return jsonify({"status": "no_food"})
-
-    # STEP 2 — deep analysis with gpt-4o (only when food confirmed)
-    try:
-        step2 = client.chat.completions.create(
-            model="gpt-4o",
-            response_format={"type": "json_object"},
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are an expert nutritionist AI. You always respond with valid JSON only. "
-                        "Be precise — only identify what you can clearly see. Do not guess if you are not confident."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                "This photo is from a chest-worn camera looking down/forward at the "
-                                "food the wearer is eating right now. Analyze it carefully and return JSON.\n\n"
-                                "RULES:\n"
-                                "- The camera angle is from above/the side (not a clean product shot) — "
-                                "judge the real portion in front of the person, not a default serving\n"
-                                "- Only identify food you can clearly see with confidence >= 80%\n"
-                                "- BRAND: Read packaging/labels carefully. If text is blurry, use the packaging "
-                                "color, shape, and logo to identify the brand — e.g. red/white can = Coca-Cola, "
-                                "brown powder box with rabbit = Nesquik, blue yogurt cup = Oikos, etc. "
-                                "Always name the brand if you can identify it visually even without reading text.\n"
-                                "- PORTION: Estimate only the portion actually visible (half eaten? full serving?)\n"
-                                "- is_liquid: ONLY set to true for beverages you drink from a glass, bottle, or cup — "
-                                "water, juice, soda, coffee, tea, milk, smoothie. "
-                                "Yogurt, soup, or anything eaten with a spoon/fork is NOT liquid (is_liquid: false)\n"
-                                "- If you are not confident enough, set food_detected to false\n\n"
-                                "Return ONLY this JSON:\n"
-                                "{\n"
-                                "  \"food_detected\": true or false,\n"
-                                "  \"dish_name\": \"specific name with brand if readable\",\n"
-                                "  \"brand\": \"brand name or null\",\n"
-                                "  \"calories\": number,\n"
-                                "  \"protein_g\": number,\n"
-                                "  \"carbs_g\": number,\n"
-                                "  \"fats_g\": number,\n"
-                                "  \"fiber_g\": number,\n"
-                                "  \"sugar_g\": number,\n"
-                                "  \"sodium_mg\": number,\n"
-                                "  \"water_ml\": ml if beverage else 0,\n"
-                                "  \"portion_size\": \"visual description\",\n"
-                                "  \"portion_eaten_percent\": 0-100,\n"
-                                "  \"is_liquid\": true only for drinkable beverages,\n"
-                                "  \"confidence_percent\": number\n"
-                                "}"
-                            )
-                        },
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "high"}}
-                    ]
-                }
-            ],
-            max_tokens=600
-        )
-        log_tokens("step2", step2.usage)
-    except Exception as e:
-        print(f"Step2 error: {e}")
-        return jsonify({"error": str(e)}), 500
-
-    content = step2.choices[0].message.content.strip()
-    print(f"GPT analysis: {content}")
-
-    if content.startswith("```"):
-        content = content.split("```")[1]
-        if content.startswith("json"):
-            content = content[4:]
-        content = content.strip()
-
-    try:
-        result = json.loads(content)
-    except Exception:
-        return jsonify({"status": "no_food"})
-
-    if not result.get("food_detected") or result.get("confidence_percent", 0) < 80:
-        print(f"Low confidence or no food: {result.get('confidence_percent')}%")
+    if not result or not result.get("food_detected") or result.get("confidence_percent", 0) < CONFIDENCE_MIN:
+        print(f"No food / low confidence: {result.get('confidence_percent') if result else None}")
         return jsonify({"status": "no_food"})
 
     # Log the meal into every target account (duplicate-detection handled per account).
@@ -698,6 +693,46 @@ def get_photo(filename):
     if filename not in photo_store_scope:
         return jsonify({"error": "Not found"}), 404
     return Response(photo_store_scope[filename][0], mimetype="image/jpeg")
+
+@app.route("/photos/<filename>/log", methods=["POST"])
+def log_photo_manually(filename):
+    """Manually add a gallery photo the auto-detection missed. Re-analyzes the
+    stored image (forced) and appends the meal to the current user's day."""
+    meals_list, photo_store_scope, _, save_fn, _ = get_scope()
+    if filename not in photo_store_scope:
+        return jsonify({"error": "Not found"}), 404
+    image_bytes = photo_store_scope[filename][0]
+    try:
+        result = run_food_analysis(image_bytes)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    if not result or not result.get("food_detected"):
+        return jsonify({"status": "no_food"})
+    result["portion_eaten_percent"] = result.get("portion_eaten_percent", 100)
+    meal = {"timestamp": utcnow_iso(), "photo_filename": filename, "data": result}
+    meals_list.append(meal)
+    save_fn()
+    print(f"Manually logged {filename}: {result.get('dish_name')}")
+    return jsonify({"status": "saved", "meal": meal})
+
+@app.route("/history", methods=["GET"])
+def get_history():
+    """Per-day totals (no photos) for the History tab."""
+    meals_list, _, _, _, _ = get_scope()
+    days = {}
+    for m in meals_list:
+        day = (m.get("timestamp") or "")[:10]
+        if not day:
+            continue
+        d = days.setdefault(day, {"date": day, "calories": 0, "protein_g": 0, "carbs_g": 0, "fats_g": 0, "meals": 0})
+        data = m["data"]
+        d["calories"] += data.get("calories") or 0
+        d["protein_g"] += data.get("protein_g") or 0
+        d["carbs_g"] += data.get("carbs_g") or 0
+        d["fats_g"] += data.get("fats_g") or 0
+        d["meals"] += 1
+    out = [days[k] for k in sorted(days.keys(), reverse=True)]  # newest first
+    return jsonify(out)
 
 @app.route("/battery", methods=["GET"])
 def get_battery():
