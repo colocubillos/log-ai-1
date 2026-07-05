@@ -480,7 +480,15 @@ def upload_photo():
             messages=[{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "Is there food or a drink visible in this image? Reply only: YES or NO"},
+                    {"type": "text", "text": (
+                        "This photo is from a camera worn on a person's chest, facing forward at what's "
+                        "in front of them. Decide if this person is EATING or DRINKING right now. "
+                        "Answer YES only if there is food or a drink they are actually having — on a "
+                        "plate, bowl, tray, cup, or wrapper directly in front of them, held in a hand, "
+                        "or being brought toward the mouth (a meal or snack in progress). "
+                        "Answer NO if food is only in the background, on a store shelf, in a fridge, on "
+                        "a screen/phone, in an ad, or otherwise not being eaten. Reply only: YES or NO"
+                    )},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "low"}}
                 ]
             }],
@@ -515,8 +523,11 @@ def upload_photo():
                         {
                             "type": "text",
                             "text": (
-                                "Analyze this food image carefully and return JSON.\n\n"
+                                "This photo is from a chest-worn camera looking down/forward at the "
+                                "food the wearer is eating right now. Analyze it carefully and return JSON.\n\n"
                                 "RULES:\n"
+                                "- The camera angle is from above/the side (not a clean product shot) — "
+                                "judge the real portion in front of the person, not a default serving\n"
                                 "- Only identify food you can clearly see with confidence >= 80%\n"
                                 "- BRAND: Read packaging/labels carefully. If text is blurry, use the packaging "
                                 "color, shape, and logo to identify the brand — e.g. red/white can = Coca-Cola, "
