@@ -47,6 +47,8 @@ photos_by_user = {}          # username -> {filename: (bytes, datetime)}
 last_detection_by_user = {}  # username -> {dish_name -> {...}}
 battery_levels = {}          # username -> level
 last_battery_level = None
+last_upload_by_user = {}     # username -> datetime of last photo upload (for online status)
+last_upload_at = None        # global (necklace-without-owner) last upload time
 
 DUPLICATE_WINDOW_MINUTES = 20
 PORTION_INCREASE_THRESHOLD = 15  # percent
@@ -392,7 +394,10 @@ def upload_photo():
 
     meals_list, photo_store_scope, last_det, save_fn, user = get_scope()
 
-    global last_upload_bytes
+    global last_upload_bytes, last_upload_at
+    last_upload_at = datetime.now(timezone.utc)  # any photo (food or not) marks the necklace "online"
+    if user:
+        last_upload_by_user[user["username"]] = last_upload_at
     photo = request.files["photo"]
     image_bytes = photo.read()
     last_upload_bytes = image_bytes
@@ -634,6 +639,8 @@ def get_today():
             "fats_goal_g": user["fats_goal_g"],
             "water_goal_ml": 2000,
         }
+    ref = last_upload_by_user.get(user["username"]) if user else last_upload_at
+    response["last_upload_seconds_ago"] = int((datetime.now(timezone.utc) - ref).total_seconds()) if ref else None
     return jsonify(response)
 
 @app.route("/photos", methods=["GET"])

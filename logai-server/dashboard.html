@@ -60,6 +60,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
 .dash-logo{font-size:20px;font-weight:800;letter-spacing:-0.5px}
 .dash-logo span{color:#00c46a}
 .dash-date{font-size:13px;color:#999}
+.necklace-status{display:inline-flex;align-items:center;gap:8px;background:#f2f2f2;border-radius:20px;padding:9px 15px;font-size:13px;font-weight:600;color:#999;margin-bottom:18px}
+.necklace-status .ns-dot{width:9px;height:9px;border-radius:50%;background:#c8c8cd;transition:all .3s}
+.necklace-status.online{background:#eafff4;color:#067a45}
+.necklace-status.online .ns-dot{background:#00c46a;box-shadow:0 0 0 4px rgba(0,196,106,.18)}
 .card{background:white;border-radius:24px;padding:28px;margin-bottom:14px}
 .card-title{font-size:12px;font-weight:600;color:#999;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:16px}
 .cal-row{display:flex;justify-content:space-between;align-items:center}
@@ -223,6 +227,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f5;
     <div class="dash-date" id="dash-date"></div>
   </div>
 
+  <div class="necklace-status" id="necklace-status">
+    <span class="ns-dot"></span><span id="ns-text">Necklace offline</span>
+  </div>
+
   <div class="card">
     <div class="card-title">Calories today</div>
     <div class="cal-row">
@@ -329,6 +337,25 @@ async function doLogin(){
 function setGoalsFromUser(u){
   if(!u) return;
   goals={calories:u.calorie_goal, protein:u.protein_goal_g, carbs:u.carbs_goal_g, fats:u.fats_goal_g};
+}
+
+function fmtAgo(s){
+  if(s<60) return s+'s ago';
+  if(s<3600) return Math.floor(s/60)+'m ago';
+  return Math.floor(s/3600)+'h ago';
+}
+
+function updateNecklaceStatus(secs){
+  const el=document.getElementById('necklace-status');
+  const txt=document.getElementById('ns-text');
+  if(!el||!txt) return;
+  if(secs!=null && secs<30){
+    el.classList.add('online');
+    txt.textContent='Necklace online';
+  } else {
+    el.classList.remove('online');
+    txt.textContent = (secs==null) ? 'Necklace offline' : 'Offline · last seen '+fmtAgo(secs);
+  }
 }
 
 function logout(){
@@ -538,6 +565,7 @@ async function loadData() {
     const res = await fetch(`${BASE_URL}/today`, token ? {headers:{'Authorization':'Bearer '+token}} : {});
     const data = await res.json();
     if(token && !data.user){ logout(); return; }  // token no longer valid -> back to login
+    updateNecklaceStatus(data.last_upload_seconds_ago);
     if(data.goals){
       goals={calories:data.goals.calorie_goal, protein:data.goals.protein_goal_g, carbs:data.goals.carbs_goal_g, fats:data.goals.fats_goal_g};
       applyGoals();
