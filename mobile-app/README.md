@@ -10,7 +10,7 @@ cd mobile-app
 npm install --legacy-peer-deps
 ```
 
-> **Why `--legacy-peer-deps`:** this project is on Expo SDK 56 (bleeding edge). Expo Router
+> **Why `--legacy-peer-deps`:** this project is on Expo SDK 54. Expo Router
 > bundles an experimental web-preview UI (`@expo/ui` → Radix) that depends on a newer
 > `react-dom` than the `react` version Expo currently pins, which makes plain `npm install`
 > fail with an ERESOLVE error. `--legacy-peer-deps` skips that peer-dependency check; it

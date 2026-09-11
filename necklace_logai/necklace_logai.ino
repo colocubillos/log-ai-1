@@ -1,50 +1,41 @@
 /*
- * log.ai necklace — BLE firmware (Seeed XIAO ESP32-S3 Sense)
- * ----------------------------------------------------------
- * Instead of joining a WiFi hotspot, the collar now advertises itself over
- * Bluetooth Low Energy as "log.ai". A phone (running the Web Bluetooth relay
- * page in the Bluefy browser) connects, receives each JPEG photo in small
- * chunks, reassembles it, and forwards it to the Railway server. This removes
- * the hotspot dependency entirely — the collar needs no WiFi credentials.
+ * log.ai necklace — WiFi firmware (Seeed XIAO ESP32-S3 Sense)
+ * -----------------------------------------------------------
+ * This is the firmware currently flashed on the collar.
  *
- * PROTOCOL (very simple, self-healing):
- *   - CONTROL characteristic (NOTIFY + WRITE):
- *       phone -> collar : write 1 byte 0x01 to start streaming, 0x00 to pause
- *       collar -> phone : notifies a 4-byte little-endian uint32 = size of the
- *                         JPEG that is about to be streamed (a "frame header")
- *   - DATA characteristic (NOTIFY):
- *       collar -> phone : the JPEG bytes, in <=180-byte chunks
+ * Every PHOTO_INTERVAL_MS the collar takes a JPEG photo and POSTs it to the
+ * Railway backend (`/upload`) as multipart/form-data, field name "photo".
+ * The server runs the AI food detection — the collar does no processing.
  *
- * The phone knows a photo is complete once it has received `size` data bytes.
- * If a frame is ever dropped/corrupted, the next CONTROL header simply resets
- * the phone's buffer — so a bad photo just gets superseded ~6s later.
+ * SETUP: copy `secrets.example.h` to `secrets.h` (same folder) and fill in the
+ * WiFi network the collar should join (usually a phone's Personal Hotspot —
+ * must be 2.4 GHz). `secrets.h` is gitignored.
  *
- * Because BLE throughput is low, the camera runs at QVGA (320x240) so each
- * photo is only ~8-15 KB and transfers in a second or two.
+ * Alternative: `../necklace_logai_ble/` streams photos over Bluetooth LE to a
+ * phone relay page instead of using WiFi (experimental, not in use).
  */
 
 #include "esp_camera.h"
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include "secrets.h"  // defines WIFI_SSID and WIFI_PASSWORD
 
-// ---- BLE identifiers ----
-#define DEVICE_NAME    "log.ai"
-#define SERVICE_UUID   "4a8f0001-2c3d-4e5f-8a9b-1c2d3e4f5a6b"
-#define CONTROL_UUID   "4a8f0002-2c3d-4e5f-8a9b-1c2d3e4f5a6b"  // NOTIFY + WRITE
-#define DATA_UUID      "4a8f0003-2c3d-4e5f-8a9b-1c2d3e4f5a6b"  // NOTIFY
+const char* ssid = WIFI_SSID;
+const char* password = WIFI_PASSWORD;
+const char* serverUrl = "https://log-ai-1-production.up.railway.app/upload";
 
-#define CHUNK_SIZE     180     // safe under iOS's negotiated notification size (~182)
-#define CHUNK_DELAY_MS 15      // small gap so the BLE stack doesn't overflow & drop chunks
-#define PHOTO_PERIOD_MS 6000   // wait between photos while connected
+// Which account this necklace belongs to. Empty ("") = no owner key, so the
+// server broadcasts its photos to BOTH demo accounts (colo + rishi). To send to
+// only one account, set this to that user's key (e.g. "rishi-necklace-2b8e4d1a").
+// Valid keys are listed in DEVICE_KEYS in logai-server/server.py.
+const char* deviceKey = "";
 
-// On-board orange LED (active LOW) — handy visual feedback during the demo.
-#ifndef LED_BUILTIN
-#define LED_BUILTIN 21
-#endif
+// Time between photos, in milliseconds.
+#define PHOTO_INTERVAL_MS 10000
 
-// ---- Camera pins (Seeed XIAO ESP32S3 Sense — official example) ----
+// Camera pin map — taken from the official Seeed XIAO ESP32S3 Sense example.
+// Do not change: these are fixed by the board's hardware.
 #define PWDN_GPIO_NUM     -1
 #define RESET_GPIO_NUM    -1
 #define XCLK_GPIO_NUM     10
@@ -61,14 +52,6 @@
 #define VSYNC_GPIO_NUM    38
 #define HREF_GPIO_NUM     47
 #define PCLK_GPIO_NUM     13
-
-// ---- BLE state ----
-BLEServer*         pServer          = nullptr;
-BLECharacteristic* pControl         = nullptr;
-BLECharacteristic* pData            = nullptr;
-volatile bool      deviceConnected  = false;
-volatile bool      oldConnected     = false;
-volatile bool      streamingEnabled = false;
 
 bool initCamera() {
   camera_config_t config;
@@ -90,19 +73,24 @@ bool initCamera() {
   config.pin_sccb_scl = SIOC_GPIO_NUM;
   config.pin_pwdn     = PWDN_GPIO_NUM;
   config.pin_reset    = RESET_GPIO_NUM;
-  config.xclk_freq_hz = 20000000;
-  config.pixel_format = PIXFORMAT_JPEG;
-  config.grab_mode    = CAMERA_GRAB_LATEST;
-  config.fb_location  = CAMERA_FB_IN_PSRAM;
-  // Low resolution on purpose — BLE is slow, so keep each JPEG small.
-  config.frame_size   = FRAMESIZE_QVGA;   // 320x240
-  config.jpeg_quality = 12;               // higher number = smaller file
-  config.fb_count     = 2;
+  // Camera settings
+  config.xclk_freq_hz = 20000000;            // 20 MHz sensor clock
+  config.pixel_format = PIXFORMAT_JPEG;      // sensor outputs JPEG directly (no on-device encoding)
+  config.grab_mode    = CAMERA_GRAB_LATEST;  // always return the newest frame, drop stale ones
+  config.fb_location  = CAMERA_FB_IN_PSRAM;  // frame buffers live in the 8 MB PSRAM
+  config.frame_size   = FRAMESIZE_SVGA;      // 800x600 — enough detail for GPT-4o to read labels
+  config.jpeg_quality = 8;                   // 0-63, lower = better quality / bigger file
+  config.fb_count     = 2;                   // double buffering
 
-  if (!psramFound()) {
+  if (psramFound()) {
+    Serial.println("PSRAM found!");
+  } else {
+    // Fallback if PSRAM isn't detected (e.g. "OPI PSRAM" not enabled in
+    // Arduino IDE > Tools > PSRAM): use internal RAM with a single buffer.
     Serial.println("No PSRAM — adjusting config");
     config.fb_location = CAMERA_FB_IN_DRAM;
     config.fb_count    = 1;
+    config.frame_size  = FRAMESIZE_SVGA;
   }
 
   esp_err_t err = esp_camera_init(&config);
@@ -110,70 +98,28 @@ bool initCamera() {
     Serial.printf("Camera failed: 0x%x\n", err);
     return false;
   }
+
   Serial.println("Camera ready!");
   return true;
 }
 
-// ---- BLE callbacks ----
-class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer* s) override {
-    deviceConnected = true;
-    Serial.println("Phone connected");
+void connectWiFi() {
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
   }
-  void onDisconnect(BLEServer* s) override {
-    deviceConnected  = false;
-    streamingEnabled = false;
-    Serial.println("Phone disconnected");
-  }
-};
-
-class ControlCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* c) override {
-    uint8_t* d   = c->getData();
-    size_t   len = c->getLength();
-    if (len > 0) {
-      streamingEnabled = (d[0] != 0);
-      Serial.printf("Streaming %s by phone\n", streamingEnabled ? "STARTED" : "paused");
-    }
-  }
-};
-
-void initBLE() {
-  BLEDevice::init(DEVICE_NAME);
-  BLEDevice::setMTU(247);  // request a larger MTU; iOS negotiates the final value
-
-  pServer = BLEDevice::createServer();
-  pServer->setCallbacks(new ServerCallbacks());
-
-  BLEService* service = pServer->createService(SERVICE_UUID);
-
-  pControl = service->createCharacteristic(
-      CONTROL_UUID,
-      BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_WRITE);
-  pControl->addDescriptor(new BLE2902());
-  pControl->setCallbacks(new ControlCallbacks());
-
-  pData = service->createCharacteristic(
-      DATA_UUID, BLECharacteristic::PROPERTY_NOTIFY);
-  pData->addDescriptor(new BLE2902());
-
-  service->start();
-
-  BLEAdvertising* adv = BLEDevice::getAdvertising();
-  adv->addServiceUUID(SERVICE_UUID);   // lets the web page filter by service
-  adv->setScanResponse(true);
-  adv->setMinPreferred(0x06);
-  BLEDevice::startAdvertising();
-  Serial.println("BLE advertising as \"" DEVICE_NAME "\"");
+  Serial.println("\nWiFi connected!");
+  Serial.println(WiFi.localIP());
 }
 
-// Stream one JPEG: notify the size header on CONTROL, then the bytes on DATA.
-void streamPhoto() {
-  // Discard a few frames so exposure settles before the real capture.
-  for (int i = 0; i < 3; i++) {
+void sendPhoto() {
+  // Discard a few frames so the sensor adjusts exposure before capturing
+  for (int i = 0; i < 4; i++) {
     camera_fb_t* dummy = esp_camera_fb_get();
     if (dummy) esp_camera_fb_return(dummy);
-    delay(80);
+    delay(100);
   }
 
   camera_fb_t* fb = esp_camera_fb_get();
@@ -181,67 +127,60 @@ void streamPhoto() {
     Serial.println("Photo error");
     return;
   }
-  uint32_t len = fb->len;
-  Serial.printf("Photo %u bytes -> streaming over BLE\n", len);
 
-  // Frame header: 4-byte little-endian size on CONTROL.
-  uint8_t hdr[4] = { (uint8_t)(len), (uint8_t)(len >> 8),
-                     (uint8_t)(len >> 16), (uint8_t)(len >> 24) };
-  pControl->setValue(hdr, 4);
-  pControl->notify();
-  delay(30);
+  Serial.printf("Photo taken — %d bytes\n", fb->len);
 
-  // Stream the JPEG in chunks.
-  size_t sent = 0;
-  while (sent < len && deviceConnected) {
-    size_t chunk = (len - sent > CHUNK_SIZE) ? CHUNK_SIZE : (len - sent);
-    pData->setValue(fb->buf + sent, chunk);
-    pData->notify();
-    sent += chunk;
-    delay(CHUNK_DELAY_MS);
+  WiFiClientSecure client;
+  client.setInsecure();  // Railway uses HTTPS; skip cert verification on ESP32
+  HTTPClient http;
+  http.begin(client, serverUrl);
+  http.setTimeout(30000);
+
+  String boundary = "----logai";
+  String contentType = "multipart/form-data; boundary=" + boundary;
+  http.addHeader("Content-Type", contentType);
+  if (strlen(deviceKey) > 0) {  // empty key -> no header -> server broadcasts to all demo accounts
+    http.addHeader("Authorization", String("Bearer ") + deviceKey);
   }
 
+  String bodyStart = "--" + boundary + "\r\n";
+  bodyStart += "Content-Disposition: form-data; name=\"photo\"; filename=\"photo.jpg\"\r\n";
+  bodyStart += "Content-Type: image/jpeg\r\n\r\n";
+  String bodyEnd = "\r\n--" + boundary + "--\r\n";
+
+  int totalLen = bodyStart.length() + fb->len + bodyEnd.length();
+  uint8_t* body = (uint8_t*)malloc(totalLen);
+
+  memcpy(body, bodyStart.c_str(), bodyStart.length());
+  memcpy(body + bodyStart.length(), fb->buf, fb->len);
+  memcpy(body + bodyStart.length() + fb->len, bodyEnd.c_str(), bodyEnd.length());
+
   esp_camera_fb_return(fb);
-  Serial.println(deviceConnected ? "Photo sent" : "Aborted (disconnected mid-send)");
+
+  int httpCode = http.POST(body, totalLen);
+  free(body);
+
+  if (httpCode == 200) {
+    String response = http.getString();
+    Serial.println("Server: " + response);
+  } else {
+    Serial.println("Server error: " + String(httpCode));
+  }
+
+  http.end();
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(1000);
-  Serial.println("Starting log.ai necklace (BLE mode)...");
-
-  pinMode(LED_BUILTIN, OUTPUT);
-  digitalWrite(LED_BUILTIN, HIGH);  // LED off (active LOW)
-
-  if (!initCamera()) {
-    Serial.println("Camera init failed — halting");
-    while (true) delay(1000);
-  }
-  initBLE();
+  delay(2000);
+  Serial.println("Starting log.ai necklace...");
+  initCamera();
+  connectWiFi();
 }
 
 void loop() {
-  // Re-advertise after a disconnect so the phone can reconnect.
-  if (!deviceConnected && oldConnected) {
-    delay(500);
-    pServer->startAdvertising();
-    Serial.println("Re-advertising...");
-    oldConnected = false;
-  }
-  if (deviceConnected && !oldConnected) {
-    oldConnected = true;
-  }
-
-  // LED on when a phone is connected.
-  digitalWrite(LED_BUILTIN, deviceConnected ? LOW : HIGH);
-
-  if (deviceConnected && streamingEnabled) {
-    streamPhoto();
-    // Wait between photos, but bail out quickly if the phone leaves.
-    for (int i = 0; i < PHOTO_PERIOD_MS / 100 && deviceConnected; i++) {
-      delay(100);
-    }
-  } else {
-    delay(100);
-  }
+  Serial.println("Taking photo...");
+  sendPhoto();
+  Serial.printf("Waiting %d seconds...\n", PHOTO_INTERVAL_MS / 1000);
+  delay(PHOTO_INTERVAL_MS);
 }

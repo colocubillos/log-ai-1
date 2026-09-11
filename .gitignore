@@ -8,12 +8,13 @@ __pycache__/
 .venv/
 venv/
 
-# Secretos - NUNCA subir claves al repo
+# Secrets — NEVER commit keys or credentials to the repo
 .env
 .env.*
 !.env.example
 *.pem
 *.key
+secrets.h
 
 # Node / React Native / Expo
 node_modules/
@@ -30,6 +31,6 @@ build/
 *.apk
 *.aab
 
-# Editores
+# Editors
 .vscode/
 .idea/

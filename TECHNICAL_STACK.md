@@ -7,7 +7,7 @@ log.ai is a wearable device that automatically detects and logs food using an on
 | | |
 |---|---|
 | **Form factor** | Pendant necklace, custom 3D-printed enclosure |
-| **Core loop** | Camera → change detection → cloud AI → structured nutrition log |
+| **Core loop** | Camera → cloud AI → structured nutrition log |
 | **Production backend** | https://log-ai-1-production.up.railway.app |
 | **Repository** | GitHub `log-ai-1` (private) |
 | **Document status** | Current as of the latest deployed build |
@@ -71,13 +71,12 @@ Reaching the 12-hour target is a power-management problem, addressed on the road
 |---|---|
 | Language | C++ (Arduino IDE 2.3.8) |
 | Board package | ESP32 Arduino Core |
-| Capture interval | Every 5 seconds |
-| On-device processing | JPEG compression before upload |
-| Change detection | Frame byte comparison — duplicate frames are never transmitted |
+| Capture interval | Every 10 seconds (`PHOTO_INTERVAL_MS`) |
+| On-device processing | Hardware JPEG from the sensor (SVGA 800×600, quality 8); 4 warm-up frames discarded for exposure |
 | Transport | HTTP client, `multipart/form-data` POST to Railway backend |
-| BLE | Planned via ESP32 BLE library |
+| BLE | Experimental alternate sketch in `necklace_logai_ble/` (not in use) |
 
-Change detection is the primary bandwidth and cost control: static scenes (desk, pocket, wall) are discarded on-device and never reach the API.
+Every frame is uploaded; cost control happens server-side in the Stage 1 detection gate below. On-device change detection (skipping static scenes) is not implemented yet.
 
 ---
 
@@ -122,7 +121,7 @@ Every confirmed meal returns:
 
 ### 4.5 Deduplication & Smart Update
 
-Because the camera fires every 5 seconds, a single meal generates many valid food frames. Two rules collapse them into one entry:
+Because the camera fires every 10 seconds, a single meal generates many valid food frames. Two rules collapse them into one entry:
 
 - **Skip:** same dish within 20 minutes **and** portion not increased by ≥15% → discard.
 - **Update:** same dish, portion increased → update the existing entry proportionally rather than creating a duplicate.
@@ -141,7 +140,7 @@ The result is one log entry per meal that tracks how much was actually eaten ove
 | Production URL | https://log-ai-1-production.up.railway.app |
 | Database | JSON file persistence (`/tmp/logai_meals.json`, `/tmp/logai_users.json`) |
 | Photo storage | In-memory, 48-hour retention, automatic cleanup |
-| Authentication | Email/password with bcrypt; Bearer token sessions |
+| Authentication | Two fixed accounts (`FIXED_USERS`), bcrypt-hashed; Bearer token sessions; per-necklace device keys (`DEVICE_KEYS`) |
 
 > **Known limitation:** JSON-file persistence is a prototype-stage choice and is scheduled for migration to PostgreSQL.
 
@@ -154,14 +153,18 @@ The result is one log entry per meal that tracks how much was actually eaten ove
 | `GET` | `/meals` | All meals |
 | `POST` | `/meals/add` | Manual meal entry |
 | `POST` | `/meals/delete` | Delete meal by timestamp |
+| `GET` | `/history` | Per-day totals |
 | `GET` | `/photos` | List photos (last 48 h) |
 | `GET` | `/photos/<filename>` | Serve photo |
+| `POST` | `/photos/<filename>/log` | Manually log a gallery photo the AI missed |
 | `GET` / `POST` | `/battery` | Read / report necklace battery level |
-| `POST` | `/register` | Create account |
 | `POST` | `/login` | Authenticate, return Bearer token |
 | `POST` | `/logout` | Invalidate token |
 | `POST` | `/profile` | Update user profile |
 | `GET` | `/` | Serve web dashboard |
+| `GET` | `/gallery` | Photo grid page |
+| `GET` | `/ble` | Web Bluetooth relay page (for the BLE firmware) |
+| `GET` | `/debug_photo` | Last raw photo received |
 
 ---
 
@@ -182,11 +185,11 @@ The result is one log entry per meal that tracks how much was actually eaten ove
 
 | Aspect | Implementation |
 |---|---|
-| Framework | React Native (Expo SDK 51) |
+| Framework | React Native (Expo SDK 54) |
 | Navigation | `expo-router` |
 | Charts | `react-native-svg` (circular macro rings) |
 | Local storage | AsyncStorage (auth token persistence) |
-| Auth | Full onboarding flow, email/password login, BMR/TDEE calculation |
+| Auth | Username/password login (fixed accounts), full onboarding flow, BMR/TDEE calculation |
 | BLE | Stubbed — WiFi mode only; `react-native-ble-plx` planned |
 | Distribution | Expo Go (development) → EAS Build (production) |
 
@@ -251,7 +254,7 @@ The result is one log entry per meal that tracks how much was actually eaten ove
 | Layer | Technology |
 |---|---|
 | Device | XIAO ESP32-S3 Sense · OV2640 · 1100 mAh LiPo · 3D-printed PLA pendant |
-| Firmware | C++ / Arduino, 5 s capture, on-device JPEG + change detection |
+| Firmware | C++ / Arduino, 10 s capture, on-device JPEG |
 | Transport | WiFi HTTP multipart POST (BLE in development) |
 | Intelligence | GPT-4o-mini gate → GPT-4o analysis, PIL preprocessing |
 | Backend | Python 3.13 · Flask · Railway · bcrypt + Bearer tokens |
