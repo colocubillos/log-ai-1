@@ -37,8 +37,6 @@ def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str):
             "meal_id": meal_id,
         }).eq("id", photo_id).execute()
         logger.info(f"Photo {photo_id}: {action} meal {meal_id} — {result.get('dish_name')}")
-
-        refresh_daily(user_id, datetime.now(timezone.utc).date())
     except Exception as e:
         logger.error(f"Photo {photo_id} processing failed: {e}")
         try:
@@ -46,6 +44,16 @@ def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str):
             sb.table("photos").update({"status": PhotoStatus.FAILED}).eq("id", photo_id).execute()
         except Exception as e:
             logger.error("Photo %s: could not mark FAILED: %s", photo_id, type(e).__name__)
+        return
+
+    # The photo is already COMPLETE at this point — a nutrition_daily refresh
+    # failure (transient DB error, missing profile, etc.) must be logged, not
+    # surfaced as a failed upload, so it gets its own try/except rather than
+    # sharing the block above.
+    try:
+        refresh_daily(user_id, datetime.now(timezone.utc).date())
+    except Exception as e:
+        logger.warning("Photo %s: nutrition_daily refresh failed: %s", photo_id, type(e).__name__)
 
 
 def _insert_photo_row(
