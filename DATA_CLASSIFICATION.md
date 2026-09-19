@@ -27,6 +27,7 @@ Every field in the database has a classification tier that drives how it is hand
 | Field | Tier |
 |-------|------|
 | All nutrition fields (calories, macros) | Confidential |
+| started_at, closed_at | Confidential |
 | state, source | Internal |
 
 ### meal_items
@@ -45,6 +46,12 @@ Every field in the database has a classification tier that drives how it is hand
 | storage_path | Internal |
 | status | Internal |
 | All size/dimension fields | Internal |
+| exif_stripped | Internal |
+
+### nutrition_daily
+| Field | Tier |
+|-------|------|
+| date, all total_* fields, score, meal_count | Confidential |
 
 ### device_keys, audit_log
 | Field | Tier |

@@ -1,5 +1,2 @@
-flask
-openai
-psycopg2-binary
-Pillow
-bcrypt
+# Backend dependencies live in logai-server/requirements.txt
+-r logai-server/requirements.txt

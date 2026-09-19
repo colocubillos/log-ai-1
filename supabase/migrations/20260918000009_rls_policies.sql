@@ -75,3 +75,6 @@ create policy "Users can view own photos" on storage.objects
     bucket_id = 'meal-photos' and
     (storage.foldername(name))[1] = auth.uid()::text
   );
+
+-- audit_log: append-only for every role, including service_role
+revoke update, delete, truncate on public.audit_log from anon, authenticated, service_role;
