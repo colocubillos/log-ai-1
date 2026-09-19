@@ -12,22 +12,65 @@ PORTION_INCREASE_THRESHOLD = 15
 
 VALID_DETECTION_METHODS = {"packaged_brand", "visual_estimate", "manual"}
 
+NUTRITION_FIELDS = (
+    "calories", "protein_g", "carbs_g", "fat_g",
+    "fiber_g", "sugar_g", "sodium_mg", "water_ml",
+)
+NUTRITION_MAX = 100000
+DEFAULT_DISH_NAME = "unknown"
+
 
 def _clamped_int(value, default: int, lo: int, hi: int) -> int:
+    # bool is an int subclass; True/False are not meaningful nutrition values.
+    if isinstance(value, bool):
+        return default
     try:
         ivalue = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(hi, ivalue))
 
 
+def _sanitize_dish_name(value) -> str:
+    if not isinstance(value, str):
+        return DEFAULT_DISH_NAME
+    stripped = value.strip()
+    return stripped or DEFAULT_DISH_NAME
+
+
+def _sanitize_brand(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() == "null":
+        return None
+    return text
+
+
+def _sanitize_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "1"}
+    # ints/None/other garbage: only a literal truthy int counts, never a str
+    return value == 1 if isinstance(value, int) else False
+
+
 def _sanitize_analysis(analysis: dict) -> dict:
     """Coerce LLM analysis output into values that satisfy the meal_items
-    DB check constraints: portion_eaten_percent and confidence_percent are
+    DB constraints and the rest of the pipeline: dish_name is a non-empty
+    str, every nutrition field is a 0..100000 integer, is_liquid is a bool,
+    brand is None or a str, portion_eaten_percent and confidence_percent are
     0-100 integers, detection_method is one of a fixed whitelist. Garbage
     or out-of-range values fall back to a safe default instead of hitting
-    the DB and raising a check-constraint error."""
+    the DB and raising a check-constraint / type error."""
     sanitized = dict(analysis)
+
+    sanitized["dish_name"] = _sanitize_dish_name(analysis.get("dish_name"))
+    sanitized["brand"] = _sanitize_brand(analysis.get("brand"))
+    sanitized["is_liquid"] = _sanitize_bool(analysis.get("is_liquid", False))
+    for field in NUTRITION_FIELDS:
+        sanitized[field] = _clamped_int(analysis.get(field, 0), default=0, lo=0, hi=NUTRITION_MAX)
 
     sanitized["portion_eaten_percent"] = _clamped_int(
         analysis.get("portion_eaten_percent", 100), default=100, lo=0, hi=100
@@ -48,6 +91,8 @@ def find_or_create_meal(user_id: str, dish_name: str, source: str, analysis: dic
     """Find active meal with same dish in window, or create new.
     Returns (meal_id, action) where action is 'created', 'updated', or 'duplicate'."""
     analysis = _sanitize_analysis(analysis)
+    # Compare and store the sanitized name, never the raw caller-supplied one.
+    dish_name = analysis["dish_name"]
     sb = get_supabase_client()
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=DUPLICATE_WINDOW_MINUTES)).isoformat()
 
@@ -72,7 +117,7 @@ def find_or_create_meal(user_id: str, dish_name: str, source: str, analysis: dic
             .execute()
         )
         for item in existing_items.data:
-            if item["dish_name"].lower() == dish_name.lower():
+            if (item.get("dish_name") or "").lower() == dish_name.lower():
                 old_portion = item["portion_eaten_percent"]
                 new_portion = analysis.get("portion_eaten_percent", 100)
                 if new_portion - old_portion >= PORTION_INCREASE_THRESHOLD:
@@ -116,7 +161,7 @@ def _insert_meal_item(meal_id: str, analysis: dict):
     sb = get_supabase_client()
     sb.table("meal_items").insert({
         "meal_id": meal_id,
-        "dish_name": analysis.get("dish_name", "unknown"),
+        "dish_name": analysis.get("dish_name") or DEFAULT_DISH_NAME,
         "brand": analysis.get("brand"),
         "portion_eaten_percent": analysis.get("portion_eaten_percent", 100),
         "calories": analysis.get("calories", 0),

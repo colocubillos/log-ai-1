@@ -36,9 +36,9 @@ def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str):
             "status": PhotoStatus.COMPLETE,
             "meal_id": meal_id,
         }).eq("id", photo_id).execute()
-        logger.info(f"Photo {photo_id}: {action} meal {meal_id} — {result.get('dish_name')}")
+        logger.info("Photo %s: %s meal %s — %s", photo_id, action, meal_id, result.get("dish_name"))
     except Exception as e:
-        logger.error(f"Photo {photo_id} processing failed: {e}")
+        logger.error("Photo %s processing failed: %s", photo_id, type(e).__name__)
         try:
             sb = get_supabase_client()
             sb.table("photos").update({"status": PhotoStatus.FAILED}).eq("id", photo_id).execute()

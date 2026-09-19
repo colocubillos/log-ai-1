@@ -52,22 +52,33 @@ def resolve_upload_auth(request: Request, authorization: str = Header(default=""
     sb = get_supabase_client()
     # Hash the incoming key and compare against stored hashes
     try:
-        result = sb.table("device_keys").select("user_id, device_name").eq("is_active", True).execute()
+        result = (
+            sb.table("device_keys")
+            .select("id, user_id, device_name, key_hash")
+            .eq("is_active", True)
+            .execute()
+        )
     except Exception as e:
         logger.warning("device_keys lookup failed: %s", type(e).__name__)
         raise AppException(503, "Authentication service unavailable") from e
-    for row in result.data:
+    for row in result.data or []:
         # We store bcrypt hashes of device keys
         # For performance with few devices this is fine; at scale, use a different scheme
-        try:
-            if bcrypt.checkpw(token.encode("utf-8"), row.get("key_hash", "").encode("utf-8")):
-                # Update last_seen
-                sb.table("device_keys").update(
-                    {"last_seen_at": datetime.now(timezone.utc).isoformat()}
-                ).eq("user_id", row["user_id"]).execute()
-                request.state.user_id = row["user_id"]
-                return {"id": row["user_id"], "email": "", "source": "device_key", "device_name": row.get("device_name")}
-        except Exception:
+        key_hash = row.get("key_hash")
+        if not key_hash:
             continue
+        try:
+            matched = bcrypt.checkpw(token.encode("utf-8"), key_hash.encode("utf-8"))
+        except ValueError as e:
+            # Malformed/non-bcrypt hash in the row — skip it, never leak the value.
+            logger.debug("device_keys row %s unusable: %s", row.get("id"), type(e).__name__)
+            continue
+        if matched:
+            # Update last_seen on this specific key, not every key the user owns
+            sb.table("device_keys").update(
+                {"last_seen_at": datetime.now(timezone.utc).isoformat()}
+            ).eq("id", row["id"]).execute()
+            request.state.user_id = row["user_id"]
+            return {"id": row["user_id"], "email": "", "source": "device_key", "device_name": row.get("device_name")}
 
     raise AppException(401, "Invalid credentials")

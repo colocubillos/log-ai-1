@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.core.exceptions import AppException, app_exception_handler
+from app.core.exceptions import AppException, app_exception_handler, unhandled_exception_handler
 from app.core.logging import setup_logging
 from app.routers import profiles, uploads, meals, nutrition
 from app.middleware.audit import AuditMiddleware
@@ -20,6 +20,7 @@ app = FastAPI(
 )
 
 app.add_exception_handler(AppException, app_exception_handler)
+app.add_exception_handler(Exception, unhandled_exception_handler)
 
 app.add_middleware(AuditMiddleware)
 app.add_middleware(

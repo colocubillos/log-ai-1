@@ -20,6 +20,12 @@ class PhotoStatus(StrEnum):
     FAILED = "failed"
 
 
+class Sex(StrEnum):
+    """Mirrors the profiles.sex DB check constraint."""
+    MALE = "male"
+    FEMALE = "female"
+
+
 class ActivityLevel(StrEnum):
     SEDENTARY = "sedentary"
     LIGHT = "light"

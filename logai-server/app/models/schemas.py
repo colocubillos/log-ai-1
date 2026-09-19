@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field
 from typing import Optional
-from app.models.enums import ActivityLevel, Goal, MealSource
+from app.models.enums import ActivityLevel, Goal, MealSource, Sex
 
 
 class ProfileUpdate(BaseModel):
@@ -8,7 +8,7 @@ class ProfileUpdate(BaseModel):
     height_cm: Optional[float] = None
     weight_kg: Optional[float] = None
     age: Optional[int] = None
-    sex: Optional[str] = None
+    sex: Optional[Sex] = None
     activity_level: Optional[ActivityLevel] = None
     goal: Optional[Goal] = None
 

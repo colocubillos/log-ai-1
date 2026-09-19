@@ -9,6 +9,7 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [isSignUp, setIsSignUp] = useState(false);
   const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const router = useRouter();
   const supabase = createClient();
@@ -16,12 +17,28 @@ export default function LoginPage() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError("");
+    setMessage("");
     setLoading(true);
 
-    const { error } = isSignUp
-      ? await supabase.auth.signUp({ email, password })
-      : await supabase.auth.signInWithPassword({ email, password });
+    if (isSignUp) {
+      const { data, error } = await supabase.auth.signUp({ email, password });
+      if (error) {
+        setError(error.message);
+        setLoading(false);
+        return;
+      }
+      if (!data.session) {
+        // Email confirmation is on: no session until the user clicks the link.
+        setMessage("Check your email to confirm your account, then sign in.");
+        setLoading(false);
+        setIsSignUp(false);
+        return;
+      }
+      router.push("/dashboard");
+      return;
+    }
 
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) {
       setError(error.message);
       setLoading(false);
@@ -45,6 +62,7 @@ export default function LoginPage() {
           {isSignUp ? "Create your account" : "Sign in to your account"}
         </p>
 
+        {message && <p className="text-green-400 text-sm text-center">{message}</p>}
         {error && <p className="text-red-400 text-sm text-center">{error}</p>}
 
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -83,7 +101,14 @@ export default function LoginPage() {
 
         <p className="text-center text-gray-500 text-sm">
           {isSignUp ? "Already have an account?" : "Don't have an account?"}{" "}
-          <button onClick={() => setIsSignUp(!isSignUp)} className="text-blue-400 hover:underline">
+          <button
+            onClick={() => {
+              setIsSignUp(!isSignUp);
+              setError("");
+              setMessage("");
+            }}
+            className="text-blue-400 hover:underline"
+          >
             {isSignUp ? "Sign in" : "Sign up"}
           </button>
         </p>

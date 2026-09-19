@@ -71,8 +71,12 @@ def check_food_present(image_bytes: bytes) -> bool:
         }],
         max_tokens=5,
     )
-    answer = resp.choices[0].message.content.strip().upper()
-    logger.info(f"Food check: {answer}")
+    content = resp.choices[0].message.content
+    if content is None:
+        logger.info("Food check: empty model response, treating as NO")
+        return False
+    answer = content.strip().upper()
+    logger.info("Food check: %s", answer)
     return "YES" in answer
 
 
@@ -96,19 +100,28 @@ def analyze_food(image_bytes: bytes, skip_food_check: bool = False) -> dict | No
         ],
         max_tokens=600,
     )
-    content = resp.choices[0].message.content.strip()
-    logger.info(f"Analysis result: {content[:100]}...")
+    content = resp.choices[0].message.content
+    if content is None:
+        logger.info("Analysis: empty model response")
+        return None
+    content = content.strip()
+    logger.info("Analysis result: %s...", content[:100])
 
     try:
         result = json.loads(content)
     except json.JSONDecodeError:
-        logger.error(f"Failed to parse analysis response")
+        logger.error("Failed to parse analysis response")
+        return None
+
+    if not isinstance(result, dict):
+        logger.error("Analysis response was not a JSON object")
         return None
 
     if not result.get("food_detected"):
         return None
-    if result.get("confidence_percent", 0) < CONFIDENCE_MIN:
-        logger.info(f"Low confidence: {result.get('confidence_percent')}")
+    confidence = result.get("confidence_percent", 0)
+    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool) or confidence < CONFIDENCE_MIN:
+        logger.info("Low or unusable confidence: %r", confidence)
         return None
 
     return result

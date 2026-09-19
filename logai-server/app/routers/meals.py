@@ -88,7 +88,7 @@ def add_meal_manual(payload: ManualMealRequest, user: dict = Depends(get_current
     try:
         refresh_daily(user["id"], datetime.now(timezone.utc).date())
     except Exception as e:
-        logger.warning(f"nutrition_daily refresh failed after manual add: {e}")
+        logger.warning("nutrition_daily refresh failed after manual add: %s", type(e).__name__)
 
     return {"status": "created", "meal_id": meal_id}
 
@@ -103,6 +103,6 @@ def delete_meal(meal_id: str, user: dict = Depends(get_current_user)):
     try:
         refresh_daily(user["id"], datetime.now(timezone.utc).date())
     except Exception as e:
-        logger.warning(f"nutrition_daily refresh failed after delete: {e}")
+        logger.warning("nutrition_daily refresh failed after delete: %s", type(e).__name__)
 
     return {"status": "deleted"}

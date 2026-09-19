@@ -51,6 +51,6 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 _write_audit_row, user_id, action, table_name, ip_address, user_agent
             )
         except Exception as e:
-            logger.warning(f"Audit log failed: {e}")
+            logger.warning("Audit log failed: %s", type(e).__name__)
 
         return response
