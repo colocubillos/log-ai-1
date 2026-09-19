@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 
 import bcrypt
@@ -6,6 +7,8 @@ from jose import jwt, JWTError
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.core.supabase import get_supabase_client
+
+logger = logging.getLogger(__name__)
 
 
 def verify_jwt(token: str) -> dict:
@@ -48,7 +51,11 @@ def resolve_upload_auth(request: Request, authorization: str = Header(default=""
     # Fall back to device key lookup
     sb = get_supabase_client()
     # Hash the incoming key and compare against stored hashes
-    result = sb.table("device_keys").select("user_id, device_name").eq("is_active", True).execute()
+    try:
+        result = sb.table("device_keys").select("user_id, device_name").eq("is_active", True).execute()
+    except Exception as e:
+        logger.warning("device_keys lookup failed: %s", type(e).__name__)
+        raise AppException(503, "Authentication service unavailable") from e
     for row in result.data:
         # We store bcrypt hashes of device keys
         # For performance with few devices this is fine; at scale, use a different scheme
@@ -59,7 +66,7 @@ def resolve_upload_auth(request: Request, authorization: str = Header(default=""
                     {"last_seen_at": datetime.now(timezone.utc).isoformat()}
                 ).eq("user_id", row["user_id"]).execute()
                 request.state.user_id = row["user_id"]
-                return {"id": row["user_id"], "source": "device_key", "device_name": row.get("device_name")}
+                return {"id": row["user_id"], "email": "", "source": "device_key", "device_name": row.get("device_name")}
         except Exception:
             continue
 
