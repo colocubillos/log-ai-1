@@ -1,0 +1,25 @@
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+
+export default async function AuthenticatedLayout({ children }: { children: React.ReactNode }) {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+
+  if (!user) {
+    redirect("/login");
+  }
+
+  return (
+    <div className="min-h-screen bg-gray-950 text-white">
+      <nav className="border-b border-gray-800 px-6 py-4 flex items-center justify-between">
+        <h1 className="text-lg font-bold">Log-AI</h1>
+        <div className="flex gap-6 text-sm text-gray-400">
+          <a href="/dashboard" className="hover:text-white">Dashboard</a>
+          <a href="/meals" className="hover:text-white">Meals</a>
+          <a href="/history" className="hover:text-white">History</a>
+        </div>
+      </nav>
+      <main className="max-w-4xl mx-auto p-6">{children}</main>
+    </div>
+  );
+}
