@@ -19,11 +19,11 @@ def test_calculate_goals_male_maintain():
 
 def test_calculate_goals_female_lose_weight():
     # BMR = 10*65 + 6.25*165 - 5*28 - 161 = 650 + 1031.25 - 140 - 161 = 1380.25
-    # TDEE = 1380.25 * 1.375 (light) = 1898.34375
-    # lose_weight: calorie_goal = tdee - 500 = 1398.34375, protein_per_kg = 2.0
+    # TDEE = 1380.25 * 1.375 (light) = 1897.84375
+    # lose_weight: calorie_goal = tdee - 500 = 1397.84375, protein_per_kg = 2.0
     # protein_g = 65 * 2.0 = 130.0
-    # fat_g = (1398.34375 * 0.25) / 9 = 38.842...
-    # carb_g = (1398.34375 - 130.0*4 - fat_g*9) / 4
+    # fat_g = (1397.84375 * 0.25) / 9 = 38.8289...
+    # carb_g = (1397.84375 - 130.0*4 - fat_g*9) / 4 = 132.0957...
     result = calculate_goals("female", 65, 165, 28, "light", "lose_weight")
     assert result == {
         "calorie_goal": 1398,

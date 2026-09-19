@@ -10,10 +10,44 @@ logger = logging.getLogger(__name__)
 DUPLICATE_WINDOW_MINUTES = 20
 PORTION_INCREASE_THRESHOLD = 15
 
+VALID_DETECTION_METHODS = {"packaged_brand", "visual_estimate", "manual"}
+
+
+def _clamped_int(value, default: int, lo: int, hi: int) -> int:
+    try:
+        ivalue = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, ivalue))
+
+
+def _sanitize_analysis(analysis: dict) -> dict:
+    """Coerce LLM analysis output into values that satisfy the meal_items
+    DB check constraints: portion_eaten_percent and confidence_percent are
+    0-100 integers, detection_method is one of a fixed whitelist. Garbage
+    or out-of-range values fall back to a safe default instead of hitting
+    the DB and raising a check-constraint error."""
+    sanitized = dict(analysis)
+
+    sanitized["portion_eaten_percent"] = _clamped_int(
+        analysis.get("portion_eaten_percent", 100), default=100, lo=0, hi=100
+    )
+    sanitized["confidence_percent"] = _clamped_int(
+        analysis.get("confidence_percent", 0), default=0, lo=0, hi=100
+    )
+
+    detection_method = analysis.get("detection_method")
+    if detection_method not in VALID_DETECTION_METHODS:
+        detection_method = "visual_estimate"
+    sanitized["detection_method"] = detection_method
+
+    return sanitized
+
 
 def find_or_create_meal(user_id: str, dish_name: str, source: str, analysis: dict) -> tuple[str, str]:
     """Find active meal with same dish in window, or create new.
     Returns (meal_id, action) where action is 'created', 'updated', or 'duplicate'."""
+    analysis = _sanitize_analysis(analysis)
     sb = get_supabase_client()
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=DUPLICATE_WINDOW_MINUTES)).isoformat()
 

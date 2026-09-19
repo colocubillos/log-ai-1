@@ -1,5 +1,6 @@
 """Audit middleware — logs every API request to audit_log table."""
 import logging
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from app.core.supabase import get_supabase_client
@@ -8,6 +9,18 @@ logger = logging.getLogger(__name__)
 
 # Routes that access confidential+ data
 AUDITED_PREFIXES = ("/api/v1/meals", "/api/v1/profiles", "/api/v1/nutrition", "/api/v1/uploads")
+
+
+def _write_audit_row(user_id, action, table_name, ip_address, user_agent):
+    """Sync insert — run off the event loop via run_in_threadpool."""
+    sb = get_supabase_client()
+    sb.table("audit_log").insert({
+        "user_id": user_id,
+        "action": action,
+        "table_name": table_name,
+        "ip_address": ip_address,
+        "user_agent": user_agent,
+    }).execute()
 
 
 class AuditMiddleware(BaseHTTPMiddleware):
@@ -22,23 +35,21 @@ class AuditMiddleware(BaseHTTPMiddleware):
         # Extract user from already-processed auth (best effort)
         user_id = getattr(request.state, "user_id", None)
 
-        try:
-            action = {
-                "GET": "read",
-                "POST": "create",
-                "PATCH": "update",
-                "PUT": "update",
-                "DELETE": "delete",
-            }.get(request.method, "read")
+        action = {
+            "GET": "read",
+            "POST": "create",
+            "PATCH": "update",
+            "PUT": "update",
+            "DELETE": "delete",
+        }.get(request.method, "read")
+        table_name = path.split("/")[3] if len(path.split("/")) > 3 else "unknown"
+        ip_address = request.client.host if request.client else None
+        user_agent = request.headers.get("user-agent")
 
-            sb = get_supabase_client()
-            sb.table("audit_log").insert({
-                "user_id": user_id,
-                "action": action,
-                "table_name": path.split("/")[3] if len(path.split("/")) > 3 else "unknown",
-                "ip_address": request.client.host if request.client else None,
-                "user_agent": request.headers.get("user-agent"),
-            }).execute()
+        try:
+            await run_in_threadpool(
+                _write_audit_row, user_id, action, table_name, ip_address, user_agent
+            )
         except Exception as e:
             logger.warning(f"Audit log failed: {e}")
 

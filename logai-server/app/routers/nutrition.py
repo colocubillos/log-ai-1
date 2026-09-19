@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query
 from app.core.security import get_current_user
 from app.core.supabase import get_supabase_client
-from app.services.nutrition import calculate_score
+from app.services.nutrition import aggregate_day, calculate_score
 
 router = APIRouter(prefix="/api/v1/nutrition", tags=["nutrition"])
 
@@ -27,26 +27,25 @@ def get_daily_nutrition(
 @router.get("/score")
 def get_today_score(user: dict = Depends(get_current_user)):
     sb = get_supabase_client()
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = datetime.now(timezone.utc).date()
 
-    # Get today's meals
-    meals = (
-        sb.table("meals")
-        .select("total_calories, total_protein_g, total_carbs_g, total_fat_g")
-        .eq("user_id", user["id"])
-        .is_("deleted_at", "null")
-        .gte("started_at", f"{today}T00:00:00Z")
+    totals = aggregate_day(user["id"], today)
+
+    profile = (
+        sb.table("profiles")
+        .select("calorie_goal, protein_goal_g")
+        .eq("id", user["id"])
+        .maybe_single()
         .execute()
     )
+    score = calculate_score(totals, profile.data) if profile else 0
 
-    totals = {
-        "total_calories": sum(m.get("total_calories", 0) or 0 for m in meals.data),
-        "total_protein_g": sum(m.get("total_protein_g", 0) or 0 for m in meals.data),
-        "total_carbs_g": sum(m.get("total_carbs_g", 0) or 0 for m in meals.data),
-        "total_fat_g": sum(m.get("total_fat_g", 0) or 0 for m in meals.data),
+    return {
+        "date": today.isoformat(),
+        "score": score,
+        "total_calories": totals["total_calories"],
+        "total_protein_g": totals["total_protein_g"],
+        "total_carbs_g": totals["total_carbs_g"],
+        "total_fat_g": totals["total_fat_g"],
+        "meal_count": totals["meal_count"],
     }
-
-    profile = sb.table("profiles").select("calorie_goal, protein_goal_g").eq("id", user["id"]).single().execute()
-    score = calculate_score(totals, profile.data) if profile.data else 0
-
-    return {"date": today, "score": score, **totals, "meal_count": len(meals.data)}

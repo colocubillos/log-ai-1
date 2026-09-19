@@ -1,6 +1,6 @@
 """Image processing: EXIF stripping, compression, upload to Supabase Storage."""
 import io
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageOps
 from app.core.supabase import get_supabase_client
 from app.utils.storage import MEAL_PHOTOS_BUCKET, photo_storage_path
 
@@ -14,10 +14,16 @@ def strip_exif_and_compress(image_bytes: bytes) -> tuple[bytes, int, int]:
     Returns (compressed_bytes, width, height)."""
     img = Image.open(io.BytesIO(image_bytes))
 
+    # Apply any EXIF orientation before we discard the EXIF payload, so a
+    # photo taken sideways/upside-down comes out right-side-up instead of
+    # silently keeping the wrong rotation forever.
+    img = ImageOps.exif_transpose(img) or img
+
     # Strip EXIF by re-creating without metadata. convert() always produces
     # a fresh image with no EXIF/info payload, and (unlike putdata() on the
     # raw pixel sequence) handles palette ("P") mode correctly.
     clean = img.convert("RGB")
+    clean.info.pop("exif", None)
 
     # Resize if needed
     w, h = clean.size

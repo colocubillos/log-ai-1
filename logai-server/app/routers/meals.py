@@ -1,44 +1,39 @@
+import logging
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends
 from app.core.security import get_current_user
 from app.core.supabase import get_supabase_client
 from app.models.schemas import ManualMealRequest
 from app.models.enums import MealState
+from app.services.nutrition import aggregate_day, refresh_daily
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/meals", tags=["meals"])
 
 
 @router.get("/today")
 def get_today(user: dict = Depends(get_current_user)):
     sb = get_supabase_client()
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = datetime.now(timezone.utc).date()
 
-    meals = (
-        sb.table("meals")
-        .select("*, meal_items(*)")
-        .eq("user_id", user["id"])
-        .is_("deleted_at", "null")
-        .gte("started_at", f"{today}T00:00:00Z")
-        .lt("started_at", f"{today}T23:59:59Z")
-        .order("started_at", desc=True)
+    totals = aggregate_day(user["id"], today)
+
+    profile = (
+        sb.table("profiles")
+        .select("calorie_goal, protein_goal_g, carb_goal_g, fat_goal_g")
+        .eq("id", user["id"])
+        .maybe_single()
         .execute()
     )
 
-    profile = sb.table("profiles").select("calorie_goal, protein_goal_g, carb_goal_g, fat_goal_g").eq("id", user["id"]).single().execute()
-
-    total_cal = sum(m.get("total_calories", 0) or 0 for m in meals.data)
-    total_pro = sum(m.get("total_protein_g", 0) or 0 for m in meals.data)
-    total_carb = sum(m.get("total_carbs_g", 0) or 0 for m in meals.data)
-    total_fat = sum(m.get("total_fat_g", 0) or 0 for m in meals.data)
-
     return {
-        "date": today,
-        "total_calories": total_cal,
-        "total_protein_g": total_pro,
-        "total_carbs_g": total_carb,
-        "total_fat_g": total_fat,
-        "meals": meals.data,
-        "goals": profile.data if profile.data else None,
+        "date": today.isoformat(),
+        "total_calories": totals["total_calories"],
+        "total_protein_g": totals["total_protein_g"],
+        "total_carbs_g": totals["total_carbs_g"],
+        "total_fat_g": totals["total_fat_g"],
+        "meals": totals["meals"],
+        "goals": profile.data if profile else None,
     }
 
 
@@ -90,6 +85,11 @@ def add_meal_manual(payload: ManualMealRequest, user: dict = Depends(get_current
         "detection_method": "manual",
     }).execute()
 
+    try:
+        refresh_daily(user["id"], datetime.now(timezone.utc).date())
+    except Exception as e:
+        logger.warning(f"nutrition_daily refresh failed after manual add: {e}")
+
     return {"status": "created", "meal_id": meal_id}
 
 
@@ -99,4 +99,10 @@ def delete_meal(meal_id: str, user: dict = Depends(get_current_user)):
     sb.table("meals").update({
         "deleted_at": datetime.now(timezone.utc).isoformat()
     }).eq("id", meal_id).eq("user_id", user["id"]).execute()
+
+    try:
+        refresh_daily(user["id"], datetime.now(timezone.utc).date())
+    except Exception as e:
+        logger.warning(f"nutrition_daily refresh failed after delete: {e}")
+
     return {"status": "deleted"}

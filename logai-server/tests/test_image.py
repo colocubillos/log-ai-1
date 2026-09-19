@@ -39,3 +39,22 @@ def test_strip_exif_and_compress_handles_palette_mode_without_raising():
     assert result_img.format == "WEBP"
     assert result_img.mode == "RGB"
     assert (width, height) == (100, 80)
+
+
+def test_strip_exif_and_compress_applies_orientation_before_stripping():
+    # Orientation=6 means "rotate 90 CW to display correctly": a 300x200
+    # image tagged this way must come out as 200x300 once the orientation
+    # is baked in, and with no EXIF left over afterward.
+    img = Image.new("RGB", (300, 200), color=(200, 100, 50))
+    exif = Image.Exif()
+    exif[274] = 6  # Orientation
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", exif=exif)
+
+    compressed, width, height = strip_exif_and_compress(buf.getvalue())
+
+    result_img = Image.open(io.BytesIO(compressed))
+    assert result_img.format == "WEBP"
+    assert (width, height) == (200, 300)
+    assert result_img.size == (200, 300)
+    assert dict(result_img.getexif()) == {}
