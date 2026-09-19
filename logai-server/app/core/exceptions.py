@@ -1,9 +1,19 @@
 import logging
 
+import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from postgrest.exceptions import APIError
 
 logger = logging.getLogger(__name__)
+
+# Exception classes whose messages carry PostgREST/DB payloads (which can echo
+# a failing row, i.e. Restricted PII). Handlers registered for a *specific*
+# class run inside Starlette's ExceptionMiddleware and are NOT re-raised to
+# ServerErrorMiddleware/uvicorn, so the server never logs their traceback.
+# The bare-Exception catch-all (which Starlette does re-raise) stays as the
+# last resort for everything else.
+PII_BEARING_EXCEPTIONS: tuple[type[Exception], ...] = (APIError, httpx.HTTPError)
 
 
 class AppException(Exception):
@@ -21,10 +31,12 @@ async def app_exception_handler(request: Request, exc: AppException) -> JSONResp
 
 
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    """Catch-all for anything that is not an AppException (e.g. a PostgREST
-    APIError). Only the exception type, its optional `.code` attribute and the
-    route are logged — never str(exc) or the exception body, which for
-    PostgREST errors can echo the failing row (Restricted PII) back to us."""
+    """Generic 500 for anything that is not an AppException. Registered for the
+    PII_BEARING_EXCEPTIONS classes (handled in ExceptionMiddleware, not
+    re-raised) and as the bare-Exception catch-all. Only the exception type,
+    its optional `.code` attribute and the route are logged — never str(exc)
+    or the exception body, which for PostgREST errors can echo the failing
+    row (Restricted PII) back to us."""
     logger.error(
         "Unhandled %s (code=%s) on %s %s",
         type(exc).__name__,

@@ -3,15 +3,19 @@
 Every place that imports get_supabase_client is patched at its import site so
 the routers, the nutrition service and the audit middleware all talk to the
 same MagicMock."""
+import logging
 from contextlib import ExitStack
 from datetime import date
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+from postgrest.exceptions import APIError
 from fastapi.testclient import TestClient
 from jose import jwt
 
 from app.core.config import settings
+from app.core.exceptions import unhandled_exception_handler
 from app.main import app
 from app.services.goals import calculate_goals
 from app.services.nutrition import aggregate_day
@@ -153,3 +157,61 @@ def test_aggregate_day_sums_items_and_falls_back_to_meal_totals():
     gte = sb.table.return_value.select.return_value.eq.return_value.is_.return_value.gte
     gte.assert_called_once_with("started_at", "2026-09-18T00:00:00Z")
     gte.return_value.lt.assert_called_once_with("started_at", "2026-09-19T00:00:00Z")
+
+
+# --- PostgREST / httpx errors never reach the server log ----------------------
+
+PII_API_ERROR = {
+    "message": "failing row contains (secret@example.com)",
+    "code": "23514",
+    "hint": None,
+    "details": "x",
+}
+
+
+def test_pii_bearing_handlers_are_registered_on_main_app():
+    assert app.exception_handlers[APIError] is unhandled_exception_handler
+    assert app.exception_handlers[httpx.HTTPError] is unhandled_exception_handler
+    assert app.exception_handlers[Exception] is unhandled_exception_handler
+
+
+def test_postgrest_api_error_is_handled_without_reraise_or_pii_in_logs(sb, caplog):
+    # _fetch_profile: select().eq().is_().maybe_single().execute()
+    sb.table.return_value.select.return_value.eq.return_value.is_.return_value.maybe_single.return_value.execute.side_effect = APIError(PII_API_ERROR)
+
+    # `client` keeps TestClient's default raise_server_exceptions=True: if the
+    # APIError were re-raised to the server layer this call would raise instead
+    # of returning a response, so getting a 500 back proves the class-specific
+    # handler path (ExceptionMiddleware, no re-raise) is the one taken.
+    with caplog.at_level(logging.DEBUG):
+        response = client.get("/api/v1/profiles/me", headers=_auth_headers())
+
+    assert response.status_code == 500
+    assert response.json() == {"error": "Internal server error"}
+
+    assert "secret@example.com" not in caplog.text
+    for record in caplog.records:
+        assert "secret@example.com" not in record.getMessage()
+        assert "secret@example.com" not in str(record.args)
+        assert record.exc_info is None
+    assert any(
+        "Unhandled APIError (code=23514) on GET /api/v1/profiles/me" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_httpx_error_is_handled_without_reraise_or_pii_in_logs(sb, caplog):
+    sb.table.return_value.select.return_value.eq.return_value.is_.return_value.maybe_single.return_value.execute.side_effect = httpx.ConnectError(
+        "connect failed for secret@example.com"
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        response = client.get("/api/v1/profiles/me", headers=_auth_headers())
+
+    assert response.status_code == 500
+    assert response.json() == {"error": "Internal server error"}
+    assert "secret@example.com" not in caplog.text
+    assert any(
+        "Unhandled ConnectError (code=None) on GET /api/v1/profiles/me" in r.getMessage()
+        for r in caplog.records
+    )
