@@ -1,0 +1,22 @@
+-- Seed data uses fake names/emails only — never real PII.
+-- This file is for local development only.
+
+-- Note: In local dev, create users via Supabase Auth UI or API.
+-- The on_auth_user_created trigger will auto-create profiles.
+-- After creating a user, update their profile:
+
+-- Example (run after creating a user in the Supabase dashboard):
+-- update public.profiles set
+--   display_name = 'Test User',
+--   height_cm = 175,
+--   weight_kg = 70,
+--   age = 25,
+--   sex = 'male',
+--   activity_level = 'moderate',
+--   goal = 'maintain',
+--   calorie_goal = 2200,
+--   protein_goal_g = 140,
+--   carb_goal_g = 250,
+--   fat_goal_g = 70,
+--   onboarded = true
+-- where id = '<user-uuid-from-auth>';
