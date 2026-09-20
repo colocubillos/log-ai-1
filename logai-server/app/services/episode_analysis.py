@@ -54,10 +54,15 @@ IMAGE_MIME = "image/webp"
 
 OPENAI_IMAGE_DETAIL = "high"
 OPENAI_MAX_TOKENS = 1500
-# Gemini 2.5 models spend "thinking" tokens out of the same budget, so the
-# output cap is generous relative to the ~1500-token JSON we actually want.
-GEMINI_MAX_OUTPUT_TOKENS = 4096
+# Gemini 2.5 models spend "thinking" tokens out of the same output budget as
+# the answer, so the cap is generous relative to the ~1500-token JSON we want
+# and the thinking budget is pinned low so it cannot eat the whole cap.
+GEMINI_MAX_OUTPUT_TOKENS = 8192
+GEMINI_THINKING_BUDGET = 1024
 TEMPERATURE = 0
+
+# The cart UI only offers these consumed-fraction steps; see snap_fraction.
+FRACTION_STEPS = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 # (input USD per 1M tokens, output USD per 1M tokens)
 PRICE_PER_M_TOKENS: dict[str, tuple[float, float]] = {
@@ -81,7 +86,16 @@ class ProviderTimeout(Exception):
 
 
 class ResponseParseError(ValueError):
-    """The provider answered, but not with a JSON object we can use."""
+    """The provider answered, but not with a JSON object we can use.
+
+    `raw_text` keeps whatever the model returned (possibly empty) and `usage`
+    its token counts when known, so the caller can persist them on the error
+    row instead of discarding the evidence."""
+
+    def __init__(self, message: str = "", raw_text: str = "", usage: dict | None = None):
+        super().__init__(message)
+        self.raw_text = raw_text if isinstance(raw_text, str) else ""
+        self.usage = dict(usage or {})
 
 
 class ResponseTruncated(ResponseParseError):
@@ -136,7 +150,7 @@ Return ONLY this JSON:
       "is_liquid": true or false,
       "detection_method": "packaged_brand" or "visual_estimate",
       "first_seen_frame": 1,
-      "last_seen_frame": 7,
+      "last_seen_frame": __LAST_FRAME__,
       "portion_size_start": "short description of the initial visible portion",
       "consumed_fraction": 0.0-1.0,
       "consumed_confidence": 0.0-1.0,
@@ -151,6 +165,12 @@ Return ONLY this JSON:
 }"""
 
 FINAL_INSTRUCTION = "Return ONLY the JSON described above."
+
+
+def questions_for(k: int) -> str:
+    """The four questions and schema, with the schema's example
+    `last_seen_frame` rendered as the number of frames actually shown."""
+    return _QUESTIONS.replace("__LAST_FRAME__", str(max(1, int(k))))
 
 
 def format_offset(seconds: float) -> str:
@@ -187,8 +207,10 @@ def build_user_text(frame_times: list[datetime], total_frames: int | None = None
     offsets = frame_offsets(frame_times)
     duration = format_duration(offsets[-1] if offsets else 0)
 
+    # Neutral wording: the cheap food gate that let these frames in is not
+    # evidence that the wearer ate, and the model must not treat it as such.
     header = (
-        f"EPISODE: {total} food-positive frames were captured over {duration}. "
+        f"EPISODE: {total} frames were captured over {duration}. "
         f"You are shown {k} of them in chronological order. Times are offsets from the first frame."
     )
     lines = []
@@ -200,7 +222,7 @@ def build_user_text(frame_times: list[datetime], total_frames: int | None = None
             line += " (episode end)"
         lines.append(line)
 
-    return header + "\n\n" + "\n".join(lines) + "\n\n" + _QUESTIONS
+    return header + "\n\n" + "\n".join(lines) + "\n\n" + questions_for(k)
 
 
 # --- providers ------------------------------------------------------------------
@@ -278,12 +300,13 @@ def _call_openai(frames: list[Frame], user_text: str) -> tuple[str, dict]:
         ],
     )
     choice = resp.choices[0]
-    if getattr(choice, "finish_reason", None) == "length":
-        raise ResponseTruncated("OpenAI hit max_tokens")
     text = choice.message.content
+    usage = _usage_from_openai(getattr(resp, "usage", None))
+    if getattr(choice, "finish_reason", None) == "length":
+        raise ResponseTruncated("OpenAI hit max_tokens", raw_text=text or "", usage=usage)
     if text is None:
-        raise ResponseParseError("empty model response")
-    return text, _usage_from_openai(getattr(resp, "usage", None))
+        raise ResponseParseError("empty model response", usage=usage)
+    return text, usage
 
 
 def _call_gemini(frames: list[Frame], user_text: str) -> tuple[str, dict]:
@@ -305,14 +328,16 @@ def _call_gemini(frames: list[Frame], user_text: str) -> tuple[str, dict]:
             response_mime_type="application/json",
             temperature=TEMPERATURE,
             max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
+            thinking_config=types.ThinkingConfig(thinking_budget=GEMINI_THINKING_BUDGET),
         ),
     )
-    if _gemini_hit_max_tokens(resp, types):
-        raise ResponseTruncated("Gemini hit max_output_tokens")
     text = resp.text
+    usage = _usage_from_gemini(getattr(resp, "usage_metadata", None))
+    if _gemini_hit_max_tokens(resp, types):
+        raise ResponseTruncated("Gemini hit max_output_tokens", raw_text=text or "", usage=usage)
     if text is None:
-        raise ResponseParseError("empty model response")
-    return text, _usage_from_gemini(getattr(resp, "usage_metadata", None))
+        raise ResponseParseError("empty model response", usage=usage)
+    return text, usage
 
 
 def _gemini_hit_max_tokens(resp, types) -> bool:
@@ -368,6 +393,15 @@ def _sanitize_nutrition(value) -> dict[str, int]:
     }
 
 
+def snap_fraction(value) -> float:
+    """Nearest cart step to a model fraction: one of {0, .25, .5, .75, 1};
+    ties go to the lower step (0.125 -> 0.0). The web cart pre-selects this
+    step, so a confirmed fraction equal to it is the wearer accepting the
+    model, not overriding it."""
+    x = _clamped_float(value, default=0.0, lo=0.0, hi=1.0)
+    return min(FRACTION_STEPS, key=lambda step: (abs(step - x), step))
+
+
 def derive_consumed(full: dict, fraction: float) -> dict[str, int]:
     """nutrition_consumed = round(full x fraction), per field."""
     fraction = _clamped_float(fraction, default=0.0, lo=0.0, hi=1.0)
@@ -410,12 +444,13 @@ def parse_and_sanitize(text: str, frame_count: int) -> dict:
     """json.loads the model text and coerce every field to the contract.
     Raises ValueError when the text is not a JSON object; every other kind
     of garbage falls back to a safe default rather than raising."""
+    raw = text if isinstance(text, str) else ""
     try:
         data = json.loads(text)
     except (json.JSONDecodeError, TypeError) as e:
-        raise ResponseParseError(f"model response is not valid JSON: {type(e).__name__}") from e
+        raise ResponseParseError(f"model response is not valid JSON: {type(e).__name__}", raw_text=raw) from e
     if not isinstance(data, dict):
-        raise ResponseParseError("model response is not a JSON object")
+        raise ResponseParseError("model response is not a JSON object", raw_text=raw)
 
     raw_items = data.get("items")
     items = [
@@ -509,7 +544,11 @@ def analyze_episode(
     raw_text, usage = caller(frames, user_text)
     latency_ms = int((time.monotonic() - started) * 1000)
 
-    parsed = parse_and_sanitize(raw_text, len(frames))
+    try:
+        parsed = parse_and_sanitize(raw_text, len(frames))
+    except ResponseParseError as e:
+        e.usage = dict(usage or {})  # the error row keeps the token counts too
+        raise
     return EpisodeAnalysis(
         **parsed,
         provider=str(provider),

@@ -91,9 +91,10 @@ def test_build_user_text_lists_frames_with_offsets_and_markers():
     text = build_user_text(_times(0, 100, 200, 300, 400, 500, 620), total_frames=62)
 
     assert text.startswith(
-        "EPISODE: 62 food-positive frames were captured over 10 min 20 s. "
+        "EPISODE: 62 frames were captured over 10 min 20 s. "
         "You are shown 7 of them in chronological order. Times are offsets from the first frame."
     )
+    assert "food-positive" not in text  # the gate's verdict is not evidence of eating
     lines = text.splitlines()
     assert "Frame 1 — t+0:00 (episode start)" in lines
     assert "Frame 2 — t+1:40" in lines
@@ -104,13 +105,25 @@ def test_build_user_text_lists_frames_with_offsets_and_markers():
     for marker in ("1. WEARER EATING", "2. CART", "3. CONSUMPTION", "4. NUTRITION", '"nutrition_full_portion"'):
         assert marker in text
     assert text.index("Frame 7") < text.index("Answer four questions.")
+    # The schema example's last_seen_frame is the number of frames shown, not a hardcoded 7.
+    assert '"first_seen_frame": 1,' in text
+    assert '"last_seen_frame": 7,' in text
+
+
+def test_build_user_text_schema_example_tracks_shown_frame_count():
+    three = build_user_text(_times(0, 30, 60), total_frames=62)
+    assert '"last_seen_frame": 3,' in three and '"last_seen_frame": 7,' not in three
+    assert '"first_seen_frame": 1,' in three
+    one = build_user_text(_times(0))
+    assert '"last_seen_frame": 1,' in one
+    assert "__LAST_FRAME__" not in three and "__LAST_FRAME__" not in one
 
 
 def test_build_user_text_defaults_total_to_shown_and_never_below_it():
     text = build_user_text(_times(0, 30))
-    assert text.startswith("EPISODE: 2 food-positive frames were captured over 30 s. You are shown 2 of them")
+    assert text.startswith("EPISODE: 2 frames were captured over 30 s. You are shown 2 of them")
     # A stale/undercounted total can't claim fewer frames than are shown.
-    assert build_user_text(_times(0, 30, 60), total_frames=1).startswith("EPISODE: 3 food-positive")
+    assert build_user_text(_times(0, 30, 60), total_frames=1).startswith("EPISODE: 3 frames")
 
 
 # --- parse_and_sanitize ---------------------------------------------------------
@@ -167,6 +180,15 @@ def test_parse_caps_items_and_drops_non_dicts():
     names = [i["dish_name"] for i in parsed["items"]]
     assert len(names) == MAX_ITEMS
     assert names == [f"dish {i}" for i in range(MAX_ITEMS)]
+
+
+def test_parse_errors_carry_the_raw_text():
+    with pytest.raises(ResponseParseError) as info:
+        parse_and_sanitize("[1, 2]", frame_count=3)
+    assert info.value.raw_text == "[1, 2]"
+    with pytest.raises(ResponseParseError) as info:
+        parse_and_sanitize("{oops", frame_count=3)
+    assert info.value.raw_text == "{oops"
 
 
 def test_parse_non_object_raises_value_error():
@@ -246,6 +268,22 @@ def test_derive_consumed_rounds_per_field():
     assert derive_consumed(full, "bad") == {k: 0 for k in full}
 
 
+# --- snap_fraction --------------------------------------------------------------
+
+@pytest.mark.parametrize("value, expected", [
+    (0.0, 0.0), (0.1, 0.0), (0.124, 0.0),
+    (0.125, 0.0),    # tie -> lower step
+    (0.126, 0.25), (0.3, 0.25), (0.375, 0.25), (0.376, 0.5),
+    (0.5, 0.5), (0.62, 0.5), (0.625, 0.5), (0.7, 0.75), (0.875, 0.75), (0.876, 1.0),
+    (0.9, 1.0), (1.0, 1.0),
+    (1.7, 1.0), (-0.4, 0.0),   # clamped first
+    ("garbage", 0.0), (None, 0.0),
+])
+def test_snap_fraction_nearest_step_ties_to_lower(value, expected):
+    assert ea.snap_fraction(value) == expected
+    assert ea.snap_fraction(value) in ea.FRACTION_STEPS
+
+
 # --- cost -----------------------------------------------------------------------
 
 def test_estimate_cost_known_and_unknown_model():
@@ -296,7 +334,7 @@ def test_openai_call_builds_interleaved_high_detail_json_request():
     k = len(frames)
     assert len(content) == 1 + 2 * k + 1
     assert content[0]["type"] == "text"
-    assert content[0]["text"].startswith("EPISODE: 62 food-positive frames were captured over 10 min 20 s.")
+    assert content[0]["text"].startswith("EPISODE: 62 frames were captured over 10 min 20 s.")
     assert content[-1] == {"type": "text", "text": FINAL_INSTRUCTION}
 
     labels = [content[1 + 2 * i]["text"] for i in range(k)]
@@ -333,8 +371,11 @@ def test_openai_length_finish_reason_raises_truncated_even_with_parsable_text():
     # A cut-off document can still happen to be valid JSON; the finish reason wins.
     client = _openai_client(json.dumps(_doc()), finish_reason="length")
     with patch.object(ea, "_get_openai_client", return_value=client):
-        with pytest.raises(ResponseTruncated):
+        with pytest.raises(ResponseTruncated) as info:
             analyze_episode(_frames(0, 10), "openai")
+    # The evidence travels with the exception so the error row can keep it.
+    assert info.value.raw_text == json.dumps(_doc())
+    assert info.value.usage == {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}
 
 
 def test_openai_garbage_text_raises_parse_error_not_truncated():
@@ -343,6 +384,23 @@ def test_openai_garbage_text_raises_parse_error_not_truncated():
             analyze_episode(_frames(0, 10), "openai")
     assert not isinstance(info.value, ResponseTruncated)
     assert isinstance(info.value, ValueError)
+    assert info.value.raw_text == "{not json"
+    assert info.value.usage == {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}
+
+
+def test_openai_empty_content_error_has_empty_raw_text_but_usage():
+    with patch.object(ea, "_get_openai_client", return_value=_openai_client(None)):
+        with pytest.raises(ResponseParseError) as info:
+            analyze_episode(_frames(0, 10), "openai")
+    assert info.value.raw_text == ""
+    assert info.value.usage["prompt_tokens"] == 1200
+
+
+def test_response_parse_error_defaults_and_non_string_raw_text():
+    plain = ResponseParseError("x")
+    assert plain.raw_text == "" and plain.usage == {}
+    assert ResponseParseError("x", raw_text=None).raw_text == ""  # type: ignore[arg-type]
+    assert str(ResponseParseError("boom")) == "boom"
 
 
 def test_openai_client_gets_analysis_timeout():
@@ -400,7 +458,10 @@ def test_gemini_call_passes_system_instruction_json_mime_and_interleaved_parts()
     assert config.system_instruction == EPISODE_SYSTEM
     assert config.response_mime_type == "application/json"
     assert config.temperature == 0
-    assert config.max_output_tokens == ea.GEMINI_MAX_OUTPUT_TOKENS
+    assert config.max_output_tokens == ea.GEMINI_MAX_OUTPUT_TOKENS == 8192
+    # Thinking shares the output budget; pin it so it cannot eat the whole cap.
+    assert isinstance(config.thinking_config, types.ThinkingConfig)
+    assert config.thinking_config.thinking_budget == ea.GEMINI_THINKING_BUDGET == 1024
 
     (content,) = kwargs["contents"]
     assert isinstance(content, types.Content)
@@ -408,7 +469,7 @@ def test_gemini_call_passes_system_instruction_json_mime_and_interleaved_parts()
     parts = content.parts
     k = len(frames)
     assert len(parts) == 1 + 2 * k + 1
-    assert parts[0].text.startswith("EPISODE: 62 food-positive frames")
+    assert parts[0].text.startswith("EPISODE: 62 frames")
     assert parts[-1].text == FINAL_INSTRUCTION
     for i in range(k):
         assert parts[1 + 2 * i].text == ["Frame 1 — t+0:00", "Frame 2 — t+1:40", "Frame 3 — t+10:20"][i]
@@ -431,11 +492,13 @@ def test_gemini_empty_text_raises_parse_error():
             analyze_episode(_frames(0, 10), "gemini")
 
 
-def test_gemini_max_tokens_finish_reason_raises_truncated():
+def test_gemini_max_tokens_finish_reason_raises_truncated_with_partial_text():
     client = _gemini_client('{"wearer_eating": true, "items": [{"dish_na', finish_reason="MAX_TOKENS")
     with patch.object(ea, "_get_gemini_client", return_value=client):
-        with pytest.raises(ResponseTruncated):
+        with pytest.raises(ResponseTruncated) as info:
             analyze_episode(_frames(0, 10), "gemini")
+    assert info.value.raw_text == '{"wearer_eating": true, "items": [{"dish_na'
+    assert info.value.usage["thoughts_tokens"] == 900
 
 
 def test_gemini_max_tokens_detected_by_name_when_enum_differs():
