@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     analysis_providers: str = "openai,gemini"
     openai_episode_model: str = "gpt-4o"
     gemini_episode_model: str = "gemini-2.5-pro"
+    # Per-provider HTTP timeout for one episode analysis call, in seconds.
+    analysis_timeout_seconds: int = 120
     # Shared secret the close-stale cron presents in X-Cron-Secret.
     cron_secret: str | None = None
 

@@ -25,6 +25,7 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime
 from typing import Literal
 
@@ -73,6 +74,24 @@ Frame = tuple[datetime, bytes]
 
 class ProviderUnavailable(Exception):
     """The provider is not configured (e.g. no API key); nothing was called."""
+
+
+class ProviderTimeout(Exception):
+    """The provider did not answer within analysis_timeout_seconds."""
+
+
+class ResponseParseError(ValueError):
+    """The provider answered, but not with a JSON object we can use."""
+
+
+class ResponseTruncated(ResponseParseError):
+    """The provider hit its output-token cap, so the JSON is cut off.
+    Distinct from plain garbage: the fix is a bigger budget, not a retry."""
+
+
+# Grace added to the per-call HTTP timeout before analyze_all gives up on a
+# provider's thread (covers client construction + encoding + parsing).
+TIMEOUT_GRACE_SECONDS = 5
 
 
 # --- prompt ---------------------------------------------------------------------
@@ -187,7 +206,8 @@ def build_user_text(frame_times: list[datetime], total_frames: int | None = None
 # --- providers ------------------------------------------------------------------
 
 def _get_openai_client() -> OpenAI:
-    return OpenAI(api_key=settings.openai_api_key)
+    # SDK default is 600 s; a hung call must not outlive analyze_all's wait.
+    return OpenAI(api_key=settings.openai_api_key, timeout=settings.analysis_timeout_seconds)
 
 
 def _get_gemini_client():
@@ -195,8 +215,14 @@ def _get_gemini_client():
     if not settings.gemini_api_key:
         raise ProviderUnavailable("GEMINI_API_KEY is not set")
     from google import genai
+    from google.genai import types
 
-    return genai.Client(api_key=settings.gemini_api_key)
+    # google-genai's HttpOptions.timeout is in MILLISECONDS (its default is
+    # None = no HTTP timeout at all); the SDK divides by 1000 internally.
+    return genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options=types.HttpOptions(timeout=settings.analysis_timeout_seconds * 1000),
+    )
 
 
 def _usage_from_openai(usage) -> dict:
@@ -251,9 +277,12 @@ def _call_openai(frames: list[Frame], user_text: str) -> tuple[str, dict]:
             {"role": "user", "content": content},
         ],
     )
-    text = resp.choices[0].message.content
+    choice = resp.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise ResponseTruncated("OpenAI hit max_tokens")
+    text = choice.message.content
     if text is None:
-        raise ValueError("empty model response")
+        raise ResponseParseError("empty model response")
     return text, _usage_from_openai(getattr(resp, "usage", None))
 
 
@@ -278,10 +307,24 @@ def _call_gemini(frames: list[Frame], user_text: str) -> tuple[str, dict]:
             max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
         ),
     )
+    if _gemini_hit_max_tokens(resp, types):
+        raise ResponseTruncated("Gemini hit max_output_tokens")
     text = resp.text
     if text is None:
-        raise ValueError("empty model response")
+        raise ResponseParseError("empty model response")
     return text, _usage_from_gemini(getattr(resp, "usage_metadata", None))
+
+
+def _gemini_hit_max_tokens(resp, types) -> bool:
+    candidates = getattr(resp, "candidates", None) or []
+    if not candidates:
+        return False
+    reason = getattr(candidates[0], "finish_reason", None)
+    if reason is None:
+        return False
+    if reason == types.FinishReason.MAX_TOKENS:
+        return True
+    return str(getattr(reason, "name", reason)).upper() == "MAX_TOKENS"
 
 
 _CALLERS = {
@@ -370,9 +413,9 @@ def parse_and_sanitize(text: str, frame_count: int) -> dict:
     try:
         data = json.loads(text)
     except (json.JSONDecodeError, TypeError) as e:
-        raise ValueError(f"model response is not valid JSON: {type(e).__name__}") from e
+        raise ResponseParseError(f"model response is not valid JSON: {type(e).__name__}") from e
     if not isinstance(data, dict):
-        raise ValueError("model response is not a JSON object")
+        raise ResponseParseError("model response is not a JSON object")
 
     raw_items = data.get("items")
     items = [
@@ -486,20 +529,33 @@ def analyze_all(
 ) -> dict[str, EpisodeAnalysis | Exception]:
     """Run every provider concurrently. Never raises: each provider's
     exception is returned in its slot so the caller can persist an error
-    row and still use whichever providers succeeded."""
+    row and still use whichever providers succeeded.
+
+    Each provider gets analysis_timeout_seconds (+ grace) from the moment
+    the pool starts; a provider still running after that is recorded as
+    ProviderTimeout and its thread is abandoned rather than waited for, so
+    one hung shadow call can never hold up persisting the primary result."""
     providers = list(dict.fromkeys(providers))
     if not providers:
         return {}
     results: dict[str, EpisodeAnalysis | Exception] = {}
-    with ThreadPoolExecutor(max_workers=len(providers)) as pool:
+    deadline = time.monotonic() + settings.analysis_timeout_seconds + TIMEOUT_GRACE_SECONDS
+    pool = ThreadPoolExecutor(max_workers=len(providers))
+    try:
         futures = {
             provider: pool.submit(analyze_episode, frames, provider, total_frames)
             for provider in providers
         }
         for provider, future in futures.items():
             try:
-                results[provider] = future.result()
+                results[provider] = future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except FutureTimeoutError:
+                logger.warning("Episode analysis via %s timed out after %ss", provider, settings.analysis_timeout_seconds)
+                results[provider] = ProviderTimeout(f"{provider} exceeded {settings.analysis_timeout_seconds}s")
             except Exception as e:  # noqa: BLE001 — captured per provider by design
                 logger.warning("Episode analysis via %s failed: %s", provider, type(e).__name__)
                 results[provider] = e
+    finally:
+        # Do not block on a hung provider thread; it dies with the process.
+        pool.shutdown(wait=False, cancel_futures=True)
     return results

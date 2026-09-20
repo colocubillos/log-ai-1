@@ -477,6 +477,13 @@ def finalize_episode(
     if primary != providers[0]:
         logger.info("Episode %s: primary provider %s failed, using %s", episode_id, providers[0], primary)
 
+    primary_analysis_id = analysis_ids.get(primary)
+    if not primary_analysis_id:
+        # Invariant: analyzed => primary_analysis_id set. Without the row id
+        # the episode stays closed and the cron retries the attempt.
+        logger.warning("Episode %s: analysis row insert returned no id; staying closed", episode_id)
+        return episode
+
     verdict: EpisodeAnalysis = results[primary]
     res = (
         sb.table(EPISODES_TABLE)
@@ -484,7 +491,7 @@ def finalize_episode(
             "state": EpisodeState.ANALYZED,
             "wearer_eating": verdict.wearer_eating,
             "wearer_confidence": verdict.wearer_confidence,
-            "primary_analysis_id": analysis_ids.get(primary),
+            "primary_analysis_id": primary_analysis_id,
         })
         .eq("id", episode_id)
         .eq("state", EpisodeState.CLOSED)

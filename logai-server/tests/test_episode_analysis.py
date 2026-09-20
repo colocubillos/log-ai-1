@@ -3,6 +3,8 @@ No network: provider clients are patched at _get_openai_client /
 _get_gemini_client and the assertions are on the requests the service
 builds and on how it sanitizes what comes back."""
 import json
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -17,7 +19,10 @@ from app.services.episode_analysis import (
     MAX_ITEMS,
     PROMPT_VERSION,
     EpisodeAnalysis,
+    ProviderTimeout,
     ProviderUnavailable,
+    ResponseParseError,
+    ResponseTruncated,
     analyze_all,
     analyze_episode,
     build_user_text,
@@ -257,10 +262,11 @@ def test_estimate_cost_known_and_unknown_model():
 
 # --- OpenAI ---------------------------------------------------------------------
 
-def _openai_client(content: str | None, prompt_tokens=1200, completion_tokens=300):
+def _openai_client(content: str | None, prompt_tokens=1200, completion_tokens=300, finish_reason="stop"):
     client = MagicMock()
     choice = MagicMock()
     choice.message.content = content
+    choice.finish_reason = finish_reason
     resp = client.chat.completions.create.return_value
     resp.choices = [choice]
     resp.usage = SimpleNamespace(
@@ -317,10 +323,32 @@ def test_openai_call_builds_interleaved_high_detail_json_request():
     assert result.parsed()["items"][0]["nutrition_consumed"]["calories"] == 200
 
 
-def test_openai_empty_content_raises():
+def test_openai_empty_content_raises_parse_error():
     with patch.object(ea, "_get_openai_client", return_value=_openai_client(None)):
-        with pytest.raises(ValueError):
+        with pytest.raises(ResponseParseError):
             analyze_episode(_frames(0, 10), "openai")
+
+
+def test_openai_length_finish_reason_raises_truncated_even_with_parsable_text():
+    # A cut-off document can still happen to be valid JSON; the finish reason wins.
+    client = _openai_client(json.dumps(_doc()), finish_reason="length")
+    with patch.object(ea, "_get_openai_client", return_value=client):
+        with pytest.raises(ResponseTruncated):
+            analyze_episode(_frames(0, 10), "openai")
+
+
+def test_openai_garbage_text_raises_parse_error_not_truncated():
+    with patch.object(ea, "_get_openai_client", return_value=_openai_client("{not json")):
+        with pytest.raises(ResponseParseError) as info:
+            analyze_episode(_frames(0, 10), "openai")
+    assert not isinstance(info.value, ResponseTruncated)
+    assert isinstance(info.value, ValueError)
+
+
+def test_openai_client_gets_analysis_timeout():
+    with patch.object(ea, "OpenAI") as ctor, patch.object(settings, "analysis_timeout_seconds", 42):
+        ea._get_openai_client()
+    assert ctor.call_args.kwargs["timeout"] == 42
 
 
 def test_analyze_episode_rejects_empty_frames_and_unknown_provider():
@@ -341,10 +369,13 @@ def test_gemini_unavailable_without_key_raises_provider_unavailable():
             ea._get_gemini_client()
 
 
-def _gemini_client(text: str | None, prompt=2000, candidates=400, thoughts=900):
+def _gemini_client(text: str | None, prompt=2000, candidates=400, thoughts=900, finish_reason="STOP"):
+    from google.genai import types
+
     client = MagicMock()
     resp = client.models.generate_content.return_value
     resp.text = text
+    resp.candidates = [SimpleNamespace(finish_reason=types.FinishReason(finish_reason))]
     resp.usage_metadata = SimpleNamespace(
         prompt_token_count=prompt,
         candidates_token_count=candidates,
@@ -394,10 +425,44 @@ def test_gemini_call_passes_system_instruction_json_mime_and_interleaved_parts()
     assert result.cost_usd == pytest.approx((2000 * 1.25 + 1300 * 10.00) / 1_000_000)
 
 
-def test_gemini_empty_text_raises():
+def test_gemini_empty_text_raises_parse_error():
     with patch.object(ea, "_get_gemini_client", return_value=_gemini_client(None)):
-        with pytest.raises(ValueError):
+        with pytest.raises(ResponseParseError):
             analyze_episode(_frames(0, 10), "gemini")
+
+
+def test_gemini_max_tokens_finish_reason_raises_truncated():
+    client = _gemini_client('{"wearer_eating": true, "items": [{"dish_na', finish_reason="MAX_TOKENS")
+    with patch.object(ea, "_get_gemini_client", return_value=client):
+        with pytest.raises(ResponseTruncated):
+            analyze_episode(_frames(0, 10), "gemini")
+
+
+def test_gemini_max_tokens_detected_by_name_when_enum_differs():
+    client = _gemini_client("{}")
+    client.models.generate_content.return_value.candidates = [SimpleNamespace(finish_reason="MAX_TOKENS")]
+    with patch.object(ea, "_get_gemini_client", return_value=client):
+        with pytest.raises(ResponseTruncated):
+            analyze_episode(_frames(0, 10), "gemini")
+
+
+def test_gemini_no_candidates_is_not_truncated():
+    client = _gemini_client(json.dumps(_doc()))
+    client.models.generate_content.return_value.candidates = None
+    with patch.object(ea, "_get_gemini_client", return_value=client):
+        assert analyze_episode(_frames(0, 10), "gemini").wearer_eating is True
+
+
+def test_gemini_client_gets_timeout_in_milliseconds():
+    import google.genai as genai
+
+    with patch.object(genai, "Client") as ctor, \
+            patch.object(settings, "gemini_api_key", "k"), \
+            patch.object(settings, "analysis_timeout_seconds", 42):
+        ea._get_gemini_client()
+    http_options = ctor.call_args.kwargs["http_options"]
+    assert http_options.timeout == 42_000  # HttpOptions.timeout is in ms
+    assert ctor.call_args.kwargs["api_key"] == "k"
 
 
 # --- analyze_all ------------------------------------------------------------------
@@ -427,6 +492,38 @@ def test_analyze_all_captures_transport_and_parse_errors():
 
     assert isinstance(results["openai"], RuntimeError)
     assert isinstance(results["gemini"], ValueError)
+
+
+def test_analyze_all_records_truncation_and_parse_errors_by_type():
+    frames = _frames(0, 100)
+    with patch.object(ea, "_get_openai_client", return_value=_openai_client("x", finish_reason="length")), \
+            patch.object(ea, "_get_gemini_client", return_value=_gemini_client("not json")):
+        results = analyze_all(frames, ["openai", "gemini"])
+    assert type(results["openai"]) is ResponseTruncated
+    assert type(results["gemini"]) is ResponseParseError
+
+
+def test_analyze_all_times_out_hung_provider_without_blocking_the_other():
+    started = threading.Event()
+
+    def fake_analyze(frames, provider, total_frames=None):
+        if provider == "gemini":
+            started.set()
+            time.sleep(1.0)  # far longer than the patched budget
+            return "late"
+        return "openai-ok"
+
+    with patch.object(ea, "analyze_episode", side_effect=fake_analyze), \
+            patch.object(settings, "analysis_timeout_seconds", 0), \
+            patch.object(ea, "TIMEOUT_GRACE_SECONDS", 0.2):
+        t0 = time.monotonic()
+        results = analyze_all(_frames(0, 1), ["openai", "gemini"])
+        elapsed = time.monotonic() - t0
+
+    assert started.is_set()
+    assert results["openai"] == "openai-ok"
+    assert isinstance(results["gemini"], ProviderTimeout)
+    assert elapsed < 0.8  # returned at the deadline, not after the 1 s sleep
 
 
 def test_analyze_all_empty_providers_and_dedup():

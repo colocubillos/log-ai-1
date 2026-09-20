@@ -624,6 +624,25 @@ def test_finalize_episode_stays_closed_when_every_provider_fails(sb):
     assert not any(p.get("state") == "analyzed" for p in payloads)
 
 
+def test_finalize_episode_stays_closed_when_primary_row_insert_returns_no_id(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
+    sampled = _episode(state="closed", frame_count=3, sampled_photo_ids=["p1", "p2", "p3"])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], sampled)
+    # Insert "succeeds" but returns no representation for the primary row.
+    sb.analyses.insert.return_value.execute.side_effect = [_result([]), _result([{"id": "an-gemini"}])]
+    runner = _runner({"openai": _analysis("openai"), "gemini": _analysis("gemini")})
+
+    result = finalize_episode("ep-1", run_analysis=runner)
+
+    assert result["state"] == "closed"
+    assert len(_analysis_inserts(sb)) == 2
+    payloads = _episode_update_payloads(sb)
+    assert payloads == [{"analysis_attempts": 1}, {"sampled_photo_ids": ["p1", "p2", "p3"]}]
+    assert not any("primary_analysis_id" in p for p in payloads)  # never analyzed without a primary id
+
+
 def test_finalize_episode_skips_unknown_configured_provider(sb):
     _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
     _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
