@@ -10,6 +10,7 @@ from postgrest.exceptions import APIError
 
 from app.core.config import settings
 from app.services import episodes
+from app.services.episode_analysis import PROMPT_VERSION, EpisodeAnalysis, ProviderUnavailable
 from app.services.episodes import (
     FrameOutcome,
     attach_frame,
@@ -18,6 +19,7 @@ from app.services.episodes import (
     finalize_episode,
     handle_frame,
     is_idle,
+    load_frames,
     open_episode,
     sample_indexes,
     select_sampled_photos,
@@ -54,14 +56,20 @@ def _episode(**overrides) -> dict:
 
 @pytest.fixture
 def sb():
-    """Per-table MagicMocks so eating_episodes and photos chains are distinct."""
+    """Per-table MagicMocks so eating_episodes, photos and episode_analyses
+    chains are distinct. `storage` is the Storage bucket mock (download)."""
     episodes_tbl = MagicMock(name="eating_episodes")
     photos_tbl = MagicMock(name="photos")
-    tables = {"eating_episodes": episodes_tbl, "photos": photos_tbl}
+    analyses_tbl = MagicMock(name="episode_analyses")
+    tables = {"eating_episodes": episodes_tbl, "photos": photos_tbl, "episode_analyses": analyses_tbl}
     client = MagicMock()
     client.table.side_effect = lambda name: tables[name]
-    with patch("app.services.episodes.get_supabase_client", return_value=client):
-        yield SimpleNamespace(episodes=episodes_tbl, photos=photos_tbl)
+    bucket = client.storage.from_.return_value
+    with patch("app.services.episodes.get_supabase_client", return_value=client), \
+            patch.object(settings, "analysis_providers", "openai,gemini"):
+        yield SimpleNamespace(
+            client=client, episodes=episodes_tbl, photos=photos_tbl, analyses=analyses_tbl, storage=bucket
+        )
 
 
 # Chain shortcuts — each mirrors exactly one query shape in the service.
@@ -94,6 +102,58 @@ def _photos_by_episode(sb):
 def _photos_ordered(sb):
     # select_sampled_photos: select().eq().order().order().execute()
     return sb.photos.select.return_value.eq.return_value.order.return_value.order.return_value.execute
+
+
+def _photos_by_ids(sb):
+    # finalize_episode frame load: select("id, storage_path, created_at").in_("id", ids).execute()
+    return sb.photos.select.return_value.in_.return_value.execute
+
+
+def _analysis_inserts(sb) -> list[dict]:
+    return [call.args[0] for call in sb.analyses.insert.call_args_list]
+
+
+def _analysis(provider: str, **overrides) -> EpisodeAnalysis:
+    fields = {
+        "wearer_eating": True,
+        "wearer_confidence": 0.85,
+        "wearer_evidence": "hand from the bottom edge",
+        "items": [],
+        "episode_notes": "",
+        "provider": provider,
+        "model": "gpt-4o" if provider == "openai" else "gemini-2.5-pro",
+        "prompt_version": PROMPT_VERSION,
+        "raw_text": '{"wearer_eating": true}',
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        "latency_ms": 1234,
+        "cost_usd": 0.000075,
+    }
+    fields.update(overrides)
+    return EpisodeAnalysis(**fields)
+
+
+def _runner(results: dict):
+    """A run_analysis stub with analyze_all's shape that records its call."""
+    return MagicMock(return_value=results)
+
+
+ALL_FAILED = {"openai": RuntimeError("boom"), "gemini": ProviderUnavailable("no key")}
+
+
+def _arm_analysis_stage(sb, photo_ids, sampled_row, analyzed_row=None, insert_ids=("an-openai", "an-gemini")):
+    """Wire the photo-row lookup, storage downloads, analysis inserts and the
+    two conditional updates (sampled_photo_ids, then closed -> analyzed)."""
+    rows = [
+        {"id": pid, "storage_path": f"{USER}/{pid}.webp", "created_at": (NOW + timedelta(seconds=i)).isoformat()}
+        for i, pid in enumerate(photo_ids)
+    ]
+    _photos_by_ids(sb).return_value = _result(rows)
+    sb.storage.download.side_effect = lambda path: f"bytes:{path}".encode()
+    sb.analyses.insert.return_value.execute.side_effect = [_result([{"id": aid}]) for aid in insert_ids]
+    updates = [_result([sampled_row])]
+    if analyzed_row is not None:
+        updates.append(_result([analyzed_row]))
+    _conditional_update(sb).side_effect = updates
 
 
 def _episode_update_payloads(sb) -> list[dict]:
@@ -372,9 +432,9 @@ def test_finalize_episode_claims_by_conditional_attempts_bump_before_any_work(sb
     _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
     _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=2)])
     _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    _conditional_update(sb).return_value = _result([_episode(state="closed", sampled_photo_ids=["p1", "p2", "p3"])])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed", sampled_photo_ids=["p1", "p2", "p3"]))
 
-    finalize_episode("ep-1")
+    finalize_episode("ep-1", run_analysis=_runner(ALL_FAILED))
 
     payloads = _episode_update_payloads(sb)
     assert payloads[0] == {"analysis_attempts": 2}
@@ -390,16 +450,18 @@ def test_finalize_episode_second_worker_loses_claim_and_does_no_sampling_write(s
         _result([]),  # second caller: another worker already bumped attempts
     ]
     _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    _conditional_update(sb).return_value = _result([_episode(state="closed", sampled_photo_ids=["p1", "p2", "p3"])])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed", sampled_photo_ids=["p1", "p2", "p3"]))
+    runner = _runner(ALL_FAILED)
 
-    first = finalize_episode("ep-1")
-    second = finalize_episode("ep-1")
+    first = finalize_episode("ep-1", run_analysis=runner)
+    second = finalize_episode("ep-1", run_analysis=runner)
 
     assert first is not None
     assert second is None
     sampling_writes = [p for p in _episode_update_payloads(sb) if "sampled_photo_ids" in p]
     assert len(sampling_writes) == 1
-    assert sb.photos.select.call_count == 1  # photos read once, by the winner only
+    runner.assert_called_once()  # analysis ran once, by the winner only
+    assert _photos_ordered(sb).call_count == 1  # sampling read once, by the winner only
 
 
 def test_finalize_episode_dismisses_below_min_frames_without_touching_photos(sb):
@@ -422,7 +484,7 @@ def test_finalize_episode_dismisses_below_min_frames_without_touching_photos(sb)
     sb.photos.update.assert_not_called()
 
 
-def test_finalize_episode_persists_sampled_ids_and_stays_closed_without_hook(sb):
+def test_finalize_episode_persists_sampled_ids_then_loads_frames_and_runs_providers(sb):
     _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
     _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
     _photos_ordered(sb).return_value = _result([
@@ -430,29 +492,162 @@ def test_finalize_episode_persists_sampled_ids_and_stays_closed_without_hook(sb)
         {"id": "p2", "sharpness": 90.0},
         {"id": "p3", "sharpness": 80.0},
     ])
-    _conditional_update(sb).return_value = _result(
-        [_episode(state="closed", frame_count=3, sampled_photo_ids=["p1", "p2", "p3"])]
-    )
+    sampled = _episode(state="closed", frame_count=3, sampled_photo_ids=["p1", "p2", "p3"])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], sampled, _episode(state="analyzed"))
+    runner = _runner({"openai": _analysis("openai"), "gemini": _analysis("gemini")})
 
-    result = finalize_episode("ep-1")
+    result = finalize_episode("ep-1", run_analysis=runner)
 
-    assert result["state"] == "closed"
-    assert _episode_update_payloads(sb) == [{"analysis_attempts": 1}, {"sampled_photo_ids": ["p1", "p2", "p3"]}]
-    assert sb.episodes.update.return_value.eq.return_value.eq.call_args.args == ("state", "closed")
+    assert result["state"] == "analyzed"
+    payloads = _episode_update_payloads(sb)
+    assert payloads[0] == {"analysis_attempts": 1}
+    assert payloads[1] == {"sampled_photo_ids": ["p1", "p2", "p3"]}
+    # Only the sampled photos are fetched and downloaded, in order.
+    sb.photos.select.return_value.in_.assert_called_once_with("id", ["p1", "p2", "p3"])
+    sb.client.storage.from_.assert_called_with("meal-photos")
+    assert [c.args[0] for c in sb.storage.download.call_args_list] == [
+        f"{USER}/p1.webp", f"{USER}/p2.webp", f"{USER}/p3.webp"
+    ]
+    frames, providers, total_frames = runner.call_args.args
+    assert providers == ["openai", "gemini"]
+    assert total_frames == 3
+    assert [b for _, b in frames] == [f"bytes:{USER}/p1.webp".encode(), f"bytes:{USER}/p2.webp".encode(),
+                                      f"bytes:{USER}/p3.webp".encode()]
+    assert [t for t, _ in frames] == [NOW, NOW + timedelta(seconds=1), NOW + timedelta(seconds=2)]
 
 
-def test_finalize_episode_hands_closed_episode_to_run_analysis_hook(sb):
+def test_finalize_episode_stores_one_analysis_row_per_provider_including_error_rows(sb):
     _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
     _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
     _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    persisted = _episode(state="closed", frame_count=3, sampled_photo_ids=["p1", "p2", "p3"])
-    _conditional_update(sb).return_value = _result([persisted])
-    hook = MagicMock(return_value={"id": "ep-1", "state": "analyzed"})
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"), _episode(state="analyzed"))
+    ok = _analysis("openai", items=[{
+        "dish_name": "Burrito", "nutrition_full_portion": {"calories": 400},
+        "nutrition_consumed": {"calories": 200}, "consumed_fraction": 0.5,
+    }])
+    runner = _runner({"openai": ok, "gemini": ProviderUnavailable("GEMINI_API_KEY is not set")})
 
-    result = finalize_episode("ep-1", run_analysis=hook)
+    finalize_episode("ep-1", run_analysis=runner)
 
-    hook.assert_called_once_with(persisted)
-    assert result == {"id": "ep-1", "state": "analyzed"}
+    rows = _analysis_inserts(sb)
+    assert [r["provider"] for r in rows] == ["openai", "gemini"]
+    success, failure = rows
+    assert success == {
+        "episode_id": "ep-1",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "prompt_version": PROMPT_VERSION,
+        "raw_response": {"text": '{"wearer_eating": true}', "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+        "parsed": ok.parsed(),
+        "latency_ms": 1234,
+        "cost_usd": 0.000075,
+    }
+    assert success["parsed"]["items"][0]["nutrition_consumed"]["calories"] == 200
+    assert "error" not in success
+    assert failure == {
+        "episode_id": "ep-1",
+        "provider": "gemini",
+        "model": settings.gemini_episode_model,
+        "prompt_version": PROMPT_VERSION,
+        "raw_response": {"text": "", "usage": {}},
+        "error": "ProviderUnavailable",   # the type only, never the message
+    }
+    assert "parsed" not in failure
+
+
+def test_finalize_episode_primary_is_first_configured_provider(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"), _episode(state="analyzed"))
+    runner = _runner({
+        "openai": _analysis("openai", wearer_eating=True, wearer_confidence=0.85),
+        "gemini": _analysis("gemini", wearer_eating=False, wearer_confidence=0.2),
+    })
+
+    result = finalize_episode("ep-1", run_analysis=runner)
+
+    assert result["state"] == "analyzed"
+    assert _episode_update_payloads(sb)[2] == {
+        "state": "analyzed",
+        "wearer_eating": True,
+        "wearer_confidence": 0.85,
+        "primary_analysis_id": "an-openai",
+    }
+    update_chain = sb.episodes.update.return_value
+    assert update_chain.eq.call_args.args == ("id", "ep-1")
+    assert update_chain.eq.return_value.eq.call_args.args == ("state", "closed")
+
+
+def test_finalize_episode_falls_back_to_second_provider_when_primary_fails(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"), _episode(state="analyzed"))
+    runner = _runner({
+        "openai": TimeoutError("slow"),
+        "gemini": _analysis("gemini", wearer_eating=False, wearer_confidence=0.3),
+    })
+
+    result = finalize_episode("ep-1", run_analysis=runner)
+
+    assert result["state"] == "analyzed"
+    rows = _analysis_inserts(sb)
+    assert rows[0]["provider"] == "openai" and rows[0]["error"] == "TimeoutError"
+    assert rows[1]["provider"] == "gemini" and "error" not in rows[1]
+    assert _episode_update_payloads(sb)[2] == {
+        "state": "analyzed",
+        "wearer_eating": False,
+        "wearer_confidence": 0.3,
+        "primary_analysis_id": "an-gemini",
+    }
+
+
+def test_finalize_episode_stays_closed_when_every_provider_fails(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
+    sampled = _episode(state="closed", frame_count=3, sampled_photo_ids=["p1", "p2", "p3"], analysis_attempts=1)
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], sampled)
+
+    result = finalize_episode("ep-1", run_analysis=_runner(ALL_FAILED))
+
+    assert result["state"] == "closed"
+    assert result["analysis_attempts"] == 1  # the claim's bump is what lets the cron retry
+    # Error rows are still stored for both providers ...
+    assert [(r["provider"], r["error"]) for r in _analysis_inserts(sb)] == [
+        ("openai", "RuntimeError"), ("gemini", "ProviderUnavailable"),
+    ]
+    # ... but nothing moves the episode to analyzed.
+    payloads = _episode_update_payloads(sb)
+    assert payloads == [{"analysis_attempts": 1}, {"sampled_photo_ids": ["p1", "p2", "p3"]}]
+    assert not any(p.get("state") == "analyzed" for p in payloads)
+
+
+def test_finalize_episode_skips_unknown_configured_provider(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"), _episode(state="analyzed"))
+    runner = _runner({"openai": _analysis("openai")})
+
+    with patch.object(settings, "analysis_providers", "anthropic, openai"):
+        result = finalize_episode("ep-1", run_analysis=runner)
+
+    assert result["state"] == "analyzed"
+    assert runner.call_args.args[1] == ["openai"]
+    assert [r["provider"] for r in _analysis_inserts(sb)] == ["openai"]
+    assert _episode_update_payloads(sb)[2]["primary_analysis_id"] == "an-openai"
+
+
+def test_finalize_episode_returns_none_when_analyzed_update_lost_race(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"))
+    _conditional_update(sb).side_effect = [_result([_episode(state="closed")]), _result([])]
+
+    assert finalize_episode("ep-1", run_analysis=_runner({"openai": _analysis("openai")})) is None
 
 
 def test_finalize_episode_returns_none_when_sampled_update_lost_race(sb):
@@ -464,6 +659,31 @@ def test_finalize_episode_returns_none_when_sampled_update_lost_race(sb):
 
     assert finalize_episode("ep-1", run_analysis=hook) is None
     hook.assert_not_called()
+
+
+# --- load_frames ----------------------------------------------------------------
+
+def test_load_frames_downloads_in_chronological_order(sb):
+    rows = [
+        {"id": "p3", "storage_path": "u/p3.webp", "created_at": (NOW + timedelta(seconds=20)).isoformat()},
+        {"id": "p1", "storage_path": "u/p1.webp", "created_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ")},
+        {"id": "p2", "storage_path": "u/p2.webp", "created_at": (NOW + timedelta(seconds=10)).isoformat()},
+    ]
+    sb.storage.download.side_effect = lambda path: path.encode()
+
+    frames = load_frames(sb.client, rows)
+
+    assert frames == [
+        (NOW, b"u/p1.webp"),
+        (NOW + timedelta(seconds=10), b"u/p2.webp"),
+        (NOW + timedelta(seconds=20), b"u/p3.webp"),
+    ]
+    sb.client.storage.from_.assert_called_with("meal-photos")
+    assert [c.args[0] for c in sb.storage.download.call_args_list] == ["u/p1.webp", "u/p2.webp", "u/p3.webp"]
+
+
+def test_load_frames_empty():
+    assert load_frames(MagicMock(), []) == []
 
 
 # --- select_sampled_photos -------------------------------------------------------

@@ -25,12 +25,20 @@ from postgrest.exceptions import APIError
 
 from app.core.config import settings
 from app.core.supabase import get_supabase_client
-from app.models.enums import EpisodeState, MealSource
+from app.models.enums import AnalysisProvider, EpisodeState, MealSource
+from app.services.episode_analysis import (
+    PROMPT_VERSION,
+    EpisodeAnalysis,
+    analyze_all,
+    model_for,
+)
+from app.utils.storage import MEAL_PHOTOS_BUCKET
 
 logger = logging.getLogger(__name__)
 
 EPISODES_TABLE = "eating_episodes"
 PHOTOS_TABLE = "photos"
+ANALYSES_TABLE = "episode_analyses"
 
 PG_UNIQUE_VIOLATION = "23505"
 MAX_ANALYSIS_ATTEMPTS = 3
@@ -309,17 +317,90 @@ def select_sampled_photos(episode_id: str, k: int | None = None) -> list[str]:
 
 # --- finalization --------------------------------------------------------------
 
+Frame = tuple[datetime, bytes]
+AnalysisRunner = Callable[[list[Frame], list[str], int | None], dict[str, EpisodeAnalysis | Exception]]
+
+
+def load_frames(sb, photos: list[dict]) -> list[Frame]:
+    """Download each sampled photo from Storage. Returns (taken_at, bytes)
+    pairs in chronological order regardless of the order `photos` came in."""
+    ordered = sorted(photos, key=lambda row: (_parse_ts(row["created_at"]), str(row.get("id", ""))))
+    bucket = sb.storage.from_(MEAL_PHOTOS_BUCKET)
+    return [(_parse_ts(row["created_at"]), bucket.download(row["storage_path"])) for row in ordered]
+
+
+def _sampled_photo_rows(sb, photo_ids: list[str]) -> list[dict]:
+    if not photo_ids:
+        return []
+    res = (
+        sb.table(PHOTOS_TABLE)
+        .select("id, storage_path, created_at")
+        .in_("id", list(photo_ids))
+        .execute()
+    )
+    return list(res.data or [])
+
+
+def _analysis_row(episode_id: str, provider: str, result: EpisodeAnalysis | Exception) -> dict:
+    """One episode_analyses row per provider. Failures store the exception
+    type only — never its message, which may echo request details."""
+    if isinstance(result, EpisodeAnalysis):
+        return {
+            "episode_id": episode_id,
+            "provider": provider,
+            "model": result.model,
+            "prompt_version": result.prompt_version,
+            "raw_response": result.raw_response(),
+            "parsed": result.parsed(),
+            "latency_ms": result.latency_ms,
+            "cost_usd": result.cost_usd,
+        }
+    return {
+        "episode_id": episode_id,
+        "provider": provider,
+        "model": model_for(provider),
+        "prompt_version": PROMPT_VERSION,
+        "raw_response": {"text": "", "usage": {}},
+        "error": type(result).__name__,
+    }
+
+
+def _configured_providers() -> list[str]:
+    """ANALYSIS_PROVIDERS entries the DB check constraint accepts; a typo is
+    logged and skipped rather than stalling every finalize."""
+    known = set(AnalysisProvider)
+    providers = settings.analysis_providers_list
+    unknown = [p for p in providers if p not in known]
+    if unknown:
+        logger.warning("Ignoring unknown analysis provider(s) in ANALYSIS_PROVIDERS: %s", ", ".join(unknown))
+    return [p for p in providers if p in known]
+
+
+def _pick_primary(providers: list[str], results: dict) -> str | None:
+    """The first configured provider's success, else the first success in
+    configured order, else None."""
+    for provider in providers:
+        if isinstance(results.get(provider), EpisodeAnalysis):
+            return provider
+    return None
+
+
 def finalize_episode(
     episode_id: str,
-    run_analysis: Callable[[dict], dict | None] | None = None,
+    run_analysis: AnalysisRunner | None = None,
 ) -> dict | None:
     """Take a closed episode forward: dismiss it when it has too few frames,
-    otherwise persist the sampled frame ids and hand off to analysis.
+    otherwise persist the sampled frame ids, run every configured analysis
+    provider over the sampled frames, store one episode_analyses row per
+    provider and move closed -> analyzed with the primary provider's verdict.
 
-    `run_analysis(episode) -> episode | None` is the B3 hook: it receives the
-    closed episode (with sampled_photo_ids) and owns closed -> analyzed.
-    Without it the episode stays `closed`. Returns None when the episode is
-    not in `closed` state, or when another worker has already claimed it.
+    `run_analysis(frames, providers, total_frames)` defaults to the real
+    `analyze_all`; tests inject a stub with the same shape. When every
+    provider fails the episode stays `closed` (its error rows are still
+    stored) and close_stale_episodes retries it, up to MAX_ANALYSIS_ATTEMPTS.
+
+    Returns None when the episode is not in `closed` state, or when another
+    worker has already claimed it.
 
     Claim: the episode is claimed by a conditional bump of analysis_attempts
     (n -> n+1, matched on state=closed and analysis_attempts=n). A
@@ -369,13 +450,53 @@ def finalize_episode(
         return None
     episode = res.data[0]
 
-    # B3: run analysis providers here — closed -> analyzed (or stays closed
-    # for the cron retry when every provider fails). The analysis_attempts
-    # claim above is the idempotency gate: exactly one worker reaches this
-    # line per attempt, so B3 must not add its own bump.
-    if run_analysis is not None:
-        return run_analysis(episode)
-    return episode
+    # The analysis_attempts claim above is the idempotency gate: exactly one
+    # worker reaches this line per attempt, so nothing below bumps it again.
+    frames = load_frames(sb, _sampled_photo_rows(sb, sampled))
+    providers = _configured_providers()
+    runner = analyze_all if run_analysis is None else run_analysis
+    results = runner(frames, providers, int(episode.get("frame_count") or 0) or None)
+
+    analysis_ids: dict[str, str] = {}
+    for provider in providers:
+        result = results.get(provider)
+        if result is None:
+            result = RuntimeError("provider produced no result")
+        inserted = sb.table(ANALYSES_TABLE).insert(_analysis_row(episode_id, provider, result)).execute()
+        if inserted.data:
+            analysis_ids[provider] = inserted.data[0]["id"]
+
+    primary = _pick_primary(providers, results)
+    if primary is None:
+        logger.warning(
+            "Episode %s: every analysis provider failed (%s); staying closed for retry",
+            episode_id,
+            ", ".join(f"{p}={type(results.get(p)).__name__}" for p in providers),
+        )
+        return episode
+    if primary != providers[0]:
+        logger.info("Episode %s: primary provider %s failed, using %s", episode_id, providers[0], primary)
+
+    verdict: EpisodeAnalysis = results[primary]
+    res = (
+        sb.table(EPISODES_TABLE)
+        .update({
+            "state": EpisodeState.ANALYZED,
+            "wearer_eating": verdict.wearer_eating,
+            "wearer_confidence": verdict.wearer_confidence,
+            "primary_analysis_id": analysis_ids.get(primary),
+        })
+        .eq("id", episode_id)
+        .eq("state", EpisodeState.CLOSED)
+        .execute()
+    )
+    if not res.data:
+        return None
+    logger.info(
+        "Episode %s analyzed via %s: wearer_eating=%s (%.2f), %d item(s)",
+        episode_id, primary, verdict.wearer_eating, verdict.wearer_confidence, len(verdict.items),
+    )
+    return res.data[0]
 
 
 def close_stale_episodes(now: datetime) -> dict[str, list[str]]:

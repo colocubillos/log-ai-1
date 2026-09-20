@@ -8,12 +8,29 @@ class Settings(BaseSettings):
     supabase_jwt_secret: str | None = None
     supabase_jwt_issuer_check: bool = True
     openai_api_key: str
+    gemini_api_key: str | None = None
     port: int = 8080
 
     # Episode pipeline
     episode_idle_minutes: int = 7
     episode_max_frames: int = 7
     episode_min_frames: int = 2
+    # Comma-separated, first entry is the primary provider whose result
+    # becomes the episode's primary_analysis_id; the rest run as shadows.
+    analysis_providers: str = "openai,gemini"
+    openai_episode_model: str = "gpt-4o"
+    gemini_episode_model: str = "gemini-2.5-pro"
+    # Shared secret the close-stale cron presents in X-Cron-Secret.
+    cron_secret: str | None = None
+
+    @property
+    def analysis_providers_list(self) -> list[str]:
+        seen: list[str] = []
+        for raw in self.analysis_providers.split(","):
+            name = raw.strip().lower()
+            if name and name not in seen:
+                seen.append(name)
+        return seen
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
