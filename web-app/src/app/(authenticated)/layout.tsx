@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 
@@ -14,9 +15,10 @@ export default async function AuthenticatedLayout({ children }: { children: Reac
       <nav className="border-b border-gray-800 px-6 py-4 flex items-center justify-between">
         <h1 className="text-lg font-bold">Log-AI</h1>
         <div className="flex gap-6 text-sm text-gray-400">
-          <a href="/dashboard" className="hover:text-white">Dashboard</a>
-          <a href="/meals" className="hover:text-white">Meals</a>
-          <a href="/history" className="hover:text-white">History</a>
+          <Link href="/episodes" className="hover:text-white">Episodes</Link>
+          <Link href="/dashboard" className="hover:text-white">Dashboard</Link>
+          <Link href="/meals" className="hover:text-white">Meals</Link>
+          <Link href="/history" className="hover:text-white">History</Link>
         </div>
       </nav>
       <main className="max-w-4xl mx-auto p-6">{children}</main>

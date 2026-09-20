@@ -1,3 +1,9 @@
+import type {
+  EpisodeConfirmRequest,
+  EpisodeDetail,
+  EpisodeListResponse,
+} from "@/lib/types/episodes";
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
 
 async function request<T>(path: string, token: string, options: RequestInit = {}): Promise<T> {
@@ -29,4 +35,23 @@ export const api = {
   getNutritionScore: (token: string) => request<unknown>("/api/v1/nutrition/score", token),
   getNutritionDaily: (token: string, days?: number) =>
     request<unknown>(`/api/v1/nutrition/daily?days=${days || 7}`, token),
+  getEpisodes: (token: string, state: string = "analyzed", limit: number = 20) =>
+    request<EpisodeListResponse>(`/api/v1/episodes?state=${state}&limit=${limit}`, token),
+  getEpisode: (token: string, id: string) =>
+    request<EpisodeDetail>(`/api/v1/episodes/${id}`, token),
+  confirmEpisode: (token: string, id: string, body: EpisodeConfirmRequest) =>
+    request<{ status: string; meal_id: string | null; kept: number }>(
+      `/api/v1/episodes/${id}/confirm`,
+      token,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  dismissEpisode: (token: string, id: string, reason: string = "not_eating") =>
+    request<{ status: string }>(`/api/v1/episodes/${id}/dismiss`, token, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  closeEpisode: (token: string, id: string) =>
+    request<{ status: string; frame_count: number }>(`/api/v1/episodes/${id}/close`, token, {
+      method: "POST",
+    }),
 };
