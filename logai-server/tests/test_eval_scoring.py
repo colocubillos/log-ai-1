@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.services.episode_analysis import PROMPT_VERSION
 from app.services.meal_state import DUPLICATE_WINDOW_MINUTES, PORTION_INCREASE_THRESHOLD
 from scripts.eval_episodes import (
     aggregate,
@@ -574,7 +575,7 @@ def test_render_table_has_rows_aggregate_and_anchoring_note():
     undefined.pop("matches")
     agg = aggregate([{**metrics, "matches": matches}, undefined])
     report = {
-        "config": {"mode": "logged", "provider": "openai", "prompt_version": "ep-v1", "anchored": True},
+        "config": {"mode": "logged", "provider": "openai", "prompt_version": PROMPT_VERSION, "anchored": True},
         "aggregate": {**agg, "n_skipped": 1, "n_anchored": 1},
         "episodes": [
             {
@@ -668,13 +669,11 @@ class _FakeSupabase:
         return _FakeQuery(self.tables.get(name, []))
 
 
-def test_run_from_logged_end_to_end(tmp_path):
-    from scripts.eval_episodes import build_parser, render_table, run
-
+def _logged_tables(prompt_version: str) -> dict:
     ep_confirmed = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     ep_not_eating = "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
     ep_dup = "33333333-cccc-4ccc-8ccc-cccccccccccc"
-    sb = _FakeSupabase({
+    return {
         "episode_confirmations": [
             {"episode_id": ep_confirmed, "user_id": "u", "confirmed_at": "2026-09-19T13:00:00+00:00",
              "analysis_id": "seen",
@@ -695,19 +694,28 @@ def test_run_from_logged_end_to_end(tmp_path):
         "episode_analyses": [
             # the row the wearer confirmed from, then a newer --persist rerun
             # that must NOT displace it
-            {"id": "seen", "episode_id": ep_confirmed, "provider": "gemini", "prompt_version": "ep-v1",
+            {"id": "seen", "episode_id": ep_confirmed, "provider": "gemini", "prompt_version": prompt_version,
              "created_at": "2026-09-19T12:41:00+00:00", "cost_usd": 0.02,
              "parsed": {"wearer_eating": True, "items": [
                  {"dish_name": "Iced Latte", "consumed_fraction": 0.6,
                   "consumed_evidence": "SECRET-EVIDENCE", "nutrition_consumed": {"calories": 100}}]}},
-            {"id": "persisted-later", "episode_id": ep_confirmed, "provider": "gemini", "prompt_version": "ep-v1",
+            {"id": "persisted-later", "episode_id": ep_confirmed, "provider": "gemini", "prompt_version": prompt_version,
              "created_at": "2026-09-20T09:00:00+00:00", "parsed": {"wearer_eating": False, "items": []}},
-            {"id": "err", "episode_id": ep_not_eating, "provider": "gemini", "prompt_version": "ep-v1",
+            {"id": "err", "episode_id": ep_not_eating, "provider": "gemini", "prompt_version": prompt_version,
              "created_at": "2026-09-19T12:00:00+00:00", "parsed": None, "error": "ProviderTimeout"},
-            {"id": "wrong-provider", "episode_id": ep_dup, "provider": "openai", "prompt_version": "ep-v1",
+            {"id": "wrong-provider", "episode_id": ep_dup, "provider": "openai", "prompt_version": prompt_version,
              "created_at": "2026-09-19T12:00:00+00:00", "parsed": {"wearer_eating": True, "items": []}},
         ],
-    })
+    }
+
+
+def test_run_from_logged_end_to_end(tmp_path):
+    from scripts.eval_episodes import build_parser, render_table, run
+
+    ep_confirmed = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    ep_not_eating = "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    ep_dup = "33333333-cccc-4ccc-8ccc-cccccccccccc"
+    sb = _FakeSupabase(_logged_tables(PROMPT_VERSION))
     args = build_parser().parse_args(["--from-logged", "--provider", "gemini"])
 
     report = run(sb, args)
@@ -738,3 +746,31 @@ def test_run_from_logged_end_to_end(tmp_path):
     import json
     text = render_table(report) + json.dumps(report, default=str)
     assert "SECRET-EVIDENCE" not in text
+
+
+def test_prompt_version_is_bumped_and_is_the_cli_default():
+    from scripts.eval_episodes import build_parser
+
+    assert PROMPT_VERSION == "ep-v1.1"
+    assert build_parser().parse_args(["--from-logged"]).prompt_version == PROMPT_VERSION
+
+
+def test_from_logged_rows_written_under_an_older_prompt_need_explicit_version():
+    """Rows stored before the ep-v1.1 bump carry ep-v1; the default (current)
+    version skips them and --prompt-version ep-v1 finds them again."""
+    from scripts.eval_episodes import build_parser, run
+
+    ep_confirmed = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    sb = _FakeSupabase(_logged_tables("ep-v1"))
+
+    default = run(sb, build_parser().parse_args(["--from-logged", "--provider", "gemini"]))
+    by_id = {e["episode_id"]: e for e in default["episodes"]}
+    assert by_id[ep_confirmed]["pred"]["error"] == "no_logged_analysis"
+    assert default["config"]["prompt_version"] == PROMPT_VERSION
+    assert default["aggregate"]["n_skipped"] == 3
+
+    pinned = run(sb, build_parser().parse_args(["--from-logged", "--provider", "gemini", "--prompt-version", "ep-v1"]))
+    by_id = {e["episode_id"]: e for e in pinned["episodes"]}
+    assert by_id[ep_confirmed]["pred"]["analysis_id"] == "seen"
+    assert pinned["config"]["prompt_version"] == "ep-v1"
+    assert pinned["aggregate"]["n_skipped"] == 2

@@ -841,7 +841,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Score episode predictions against confirmed carts.",
     )
     parser.add_argument("--provider", choices=[p.value for p in AnalysisProvider], default=AnalysisProvider.OPENAI.value)
-    parser.add_argument("--prompt-version", default=PROMPT_VERSION)
+    parser.add_argument(
+        "--prompt-version",
+        default=PROMPT_VERSION,
+        help=f"--from-logged only: the prompt version that was live when the rows were written (default: current, {PROMPT_VERSION})",
+    )
     parser.add_argument("--from-logged", action="store_true", help="score stored episode_analyses rows; no model calls")
     parser.add_argument("--baseline", choices=["legacy"], help="replay the old per-photo path over the same frames")
     parser.add_argument("--limit", type=int, default=None, help="newest N confirmations")

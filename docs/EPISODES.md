@@ -102,6 +102,7 @@ Prints `DEVICE_KEY="lg_..."` exactly once; paste it into the firmware's
 cd logai-server
 .venv/bin/python -m scripts.eval_episodes --from-logged --provider openai --limit 20   # free: stored rows
 .venv/bin/python -m scripts.eval_episodes --from-logged --provider gemini              # shadow provider
+.venv/bin/python -m scripts.eval_episodes --from-logged --provider openai --prompt-version ep-v1   # rows written before the ep-v1.1 bump
 .venv/bin/python -m scripts.eval_episodes --provider openai --limit 10 --out /tmp/rerun.json   # spends money
 ```
 

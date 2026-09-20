@@ -46,9 +46,15 @@ the production ones (same provider, same prompt version, later `created_at`).
 
 Filters: `--limit N` (newest N confirmations), `--since ISO`, `--user-id UUID`,
 `--episode-ids a,b,c`. `--prompt-version` defaults to the current
-`PROMPT_VERSION` and only matters for `--from-logged`; in rerun mode
-`analyze_episode` always uses the current prompt and the harness warns on
-stderr if you passed something else. `--baseline legacy` always uses the
+`PROMPT_VERSION` (`app/services/episode_analysis.py`) and only matters for
+`--from-logged`, where it **must name the version that was live when the rows
+were written** — rows carry the `prompt_version` they were produced with and a
+mismatch is reported as `no_logged_analysis` (skipped), not as a bad score.
+Every prompt wording change bumps the tag (the CHANGELOG comment above
+`PROMPT_VERSION` says what changed); anything written before the `ep-v1.1`
+bump is `ep-v1`, so score those rows with `--from-logged --prompt-version ep-v1`.
+In rerun mode `analyze_episode` always uses the current prompt and the harness
+warns on stderr if you passed something else. `--baseline legacy` always uses the
 OpenAI single-frame path and rejects any other `--provider`.
 
 ### Which logged row is scored

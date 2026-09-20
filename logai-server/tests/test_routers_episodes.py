@@ -18,7 +18,7 @@ from postgrest.exceptions import APIError
 
 from app.core.config import settings
 from app.main import app
-from app.services.episode_analysis import derive_consumed
+from app.services.episode_analysis import PROMPT_VERSION, derive_consumed
 
 client = TestClient(app)
 # Starlette re-raises after the bare-Exception handler has produced the 500;
@@ -206,7 +206,7 @@ def _analysis(analysis_id: str = ANALYSIS_ID, provider: str = "openai", parsed: 
         "episode_id": EPISODE_ID,
         "provider": provider,
         "model": "gpt-4o" if provider == "openai" else "gemini-2.5-pro",
-        "prompt_version": "ep-v1",
+        "prompt_version": PROMPT_VERSION,
         "latency_ms": 4200,
         "cost_usd": 0.0123,
         "parsed": parsed,
@@ -414,12 +414,12 @@ def test_detail_returns_cart_from_primary_and_signed_frames_in_sampled_order(sb)
     assert body["episode_notes"] == "lunch"
     assert body["provider"] == "openai"
     assert body["model"] == "gpt-4o"
-    assert body["prompt_version"] == "ep-v1"
+    assert body["prompt_version"] == PROMPT_VERSION
 
     analyses = body["analyses"]
     assert [a["provider"] for a in analyses] == ["openai", "gemini"]
     assert analyses[0] == {
-        "id": ANALYSIS_ID, "provider": "openai", "model": "gpt-4o", "prompt_version": "ep-v1",
+        "id": ANALYSIS_ID, "provider": "openai", "model": "gpt-4o", "prompt_version": PROMPT_VERSION,
         "latency_ms": 4200, "cost_usd": 0.0123, "wearer_eating": True, "item_count": 2, "error": None,
     }
     assert analyses[1]["error"] == "ReadTimeout"

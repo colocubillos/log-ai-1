@@ -46,7 +46,8 @@ from app.services.meal_state import (
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "ep-v1"
+# ep-v1.1: neutral header ("frames" not "food-positive"), schema example uses actual frame count
+PROMPT_VERSION = "ep-v1.1"
 MAX_ITEMS = 10
 MAX_TEXT_LEN = 300
 MAX_NOTES_LEN = 1000
