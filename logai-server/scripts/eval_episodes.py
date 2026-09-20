@@ -52,7 +52,7 @@ from typing import Any
 from app.core.supabase import get_supabase_client
 from app.models.enums import AnalysisProvider, DismissReason, EpisodeState
 from app.services.analysis import analyze_food
-from app.services.episode_analysis import PROMPT_VERSION, EpisodeAnalysis, analyze_episode, model_for
+from app.services.episode_analysis import PROMPT_VERSION, EpisodeAnalysis, analyze_episode, model_for, snap_fraction
 from app.services.episodes import (
     ANALYSES_TABLE,
     EPISODES_TABLE,
@@ -179,6 +179,22 @@ def _mean(values: list[float]) -> float | None:
     return (sum(values) / len(values)) if values else None
 
 
+def fraction_user_touched(truth_item: dict) -> bool | None:
+    """Did the wearer move this item's fraction off the step the cart
+    pre-selected for them? The UI snaps the model's fraction to the nearest
+    of {0, .25, .5, .75, 1} before showing it, so only a confirmed fraction
+    that differs from that snapped step is a wearer decision. None when the
+    truth item carries no model_consumed_fraction (user-added or legacy)."""
+    model_fraction = truth_item.get("model_consumed_fraction")
+    if model_fraction is None:
+        return None
+    try:
+        model_fraction = float(model_fraction)
+    except (TypeError, ValueError):
+        return None
+    return _fraction(truth_item) != snap_fraction(model_fraction)
+
+
 def truth_from_confirmation(episode: dict, confirmation: dict) -> dict:
     """Ground truth for one episode.
 
@@ -227,7 +243,15 @@ def score_episode(truth: dict, pred: dict, threshold: float = MATCH_THRESHOLD) -
     * User-added truth items (source == "user") are never matched: the
       model did not predict them, so they count as recall misses.
     * fraction_abs_errors / calorie_abs_errors: |pred - truth| over matched
-      pairs, on consumed_fraction and consumed calories."""
+      pairs, on consumed_fraction and consumed calories. The calorie figure
+      is an AGREEMENT measure, not accuracy: a model item's truth calories
+      are the primary model's own full-portion estimate x the confirmed
+      fraction (only user-added items carry human-entered calories).
+    * fraction_user_touched (per match) / n_user_touched_fractions: whether
+      the wearer moved the fraction off the cart's pre-selected step
+      (snap_fraction of the model's value). Accepting the snapped step is
+      not a correction; None when the truth item has no
+      model_consumed_fraction (older rows)."""
     pred_items = list(pred.get("items") or [])
     truth_wearer = truth.get("wearer_eating")
     pred_wearer = pred.get("wearer_eating")
@@ -249,14 +273,20 @@ def score_episode(truth: dict, pred: dict, threshold: float = MATCH_THRESHOLD) -
             "fraction_abs_errors": [],
             "calorie_abs_errors": [],
             "mae_fraction": None,
-            "mae_calories": None,
+            "kcal_agreement_mae": None,
+            "n_user_touched_fractions": None,
         }
     truth_items = list(truth["items"])
 
     model_truth = [(j, t) for j, t in enumerate(truth_items) if t.get("source") != SOURCE_USER]
     raw_matches = match_items(pred_items, [t for _, t in model_truth], threshold)
     matches = [
-        {"pred_index": m["pred_index"], "truth_index": model_truth[m["truth_index"]][0], "score": m["score"]}
+        {
+            "pred_index": m["pred_index"],
+            "truth_index": model_truth[m["truth_index"]][0],
+            "score": m["score"],
+            "fraction_user_touched": fraction_user_touched(truth_items[model_truth[m["truth_index"]][0]]),
+        }
         for m in raw_matches
     ]
 
@@ -288,7 +318,8 @@ def score_episode(truth: dict, pred: dict, threshold: float = MATCH_THRESHOLD) -
         "fraction_abs_errors": fraction_errors,
         "calorie_abs_errors": calorie_errors,
         "mae_fraction": _mean(fraction_errors),
-        "mae_calories": _mean(calorie_errors),
+        "kcal_agreement_mae": _mean(calorie_errors),
+        "n_user_touched_fractions": sum(1 for m in matches if m["fraction_user_touched"]),
     }
 
 
@@ -300,8 +331,10 @@ def aggregate(episode_scores: list[dict], costs: list[float] | None = None) -> d
     something) and f1 comes from those means. micro_precision /
     micro_recall / micro_f1 pool matched, predicted and truth items across
     every item-scored episode, so a model that predicts nothing cannot earn
-    precision it did not pay for. MAEs pool every matched pair (an episode
-    with more items weighs more, which is what a per-item error should do)."""
+    precision it did not pay for. MAE / kcal agreement pool every matched
+    pair (an episode with more items weighs more, which is what a per-item
+    error should do). n_user_touched_fractions counts matched pairs whose
+    fraction the wearer moved off the cart's pre-selected step."""
     wearer = [s["wearer_correct"] for s in episode_scores if s.get("wearer_correct") is not None]
     precisions = [s["precision"] for s in episode_scores if s.get("precision") is not None]
     recalls = [s["recall"] for s in episode_scores if s.get("recall") is not None]
@@ -325,6 +358,7 @@ def aggregate(episode_scores: list[dict], costs: list[float] | None = None) -> d
         micro_f1 = 2 * micro_p * micro_r / (micro_p + micro_r)
 
     cost_values = [c for c in (costs or []) if c is not None]
+    user_touched = sum(int(s.get("n_user_touched_fractions") or 0) for s in item_scored)
     return {
         "n_episodes": len(episode_scores),
         "n_wearer_scored": len(wearer),
@@ -338,8 +372,9 @@ def aggregate(episode_scores: list[dict], costs: list[float] | None = None) -> d
         "micro_recall": micro_r,
         "micro_f1": micro_f1,
         "mae_fraction": _mean(fraction_errors),
-        "mae_calories": _mean(calorie_errors),
+        "kcal_agreement_mae": _mean(calorie_errors),
         "n_matched_pairs": len(fraction_errors),
+        "n_user_touched_fractions": user_touched,
         "n_matched_items": n_matched,
         "n_truth_items": n_truth_items,
         "n_pred_items": n_pred_items,
@@ -630,6 +665,7 @@ def _truth_view(truth: dict) -> dict:
                 "brand": t.get("brand"),
                 "source": t.get("source"),
                 "consumed_fraction": _fraction(t),
+                "model_consumed_fraction": t.get("model_consumed_fraction"),
                 "calories": _calories(t),
             }
             for t in truth["items"]
@@ -748,7 +784,7 @@ def render_table(report: dict) -> str:
             "Compare with rerun, the shadow provider or --baseline legacy."
         )
     lines.append("")
-    cols = f"{'episode':<8} {'date':<10} {'truth':<5} {'pred':<4} {'A':<1} {'P':>6} {'R':>6} {'MAEfr':>6} {'MAEkc':>7} {'np/nt':>6}"
+    cols = f"{'episode':<8} {'date':<10} {'truth':<5} {'pred':<4} {'A':<1} {'P':>6} {'R':>6} {'MAEfr':>6} {'kcalΔ':>7} {'np/nt':>6}"
     lines.append(cols)
     lines.append("-" * len(cols))
     for ep in report["episodes"]:
@@ -773,14 +809,14 @@ def render_table(report: dict) -> str:
         lines.append(
             f"{ep['episode_id'][:8]:<8} {date:<10} {truth_eating:<5} {_fmt_bool(ep['pred']['wearer_eating']):<4} {anchored} "
             f"{_fmt_num(m['precision'])} {_fmt_num(m['recall'])} {_fmt_num(m['mae_fraction'])} "
-            f"{_fmt_num(m['mae_calories'], 0, 7)} {counts:>6}{note}"
+            f"{_fmt_num(m['kcal_agreement_mae'], 0, 7)} {counts:>6}{note}"
         )
     lines.append("-" * len(cols))
     lines.append(
         f"{'ALL':<8} {'n=' + str(agg['n_episodes']):<10} "
         f"{'acc ' + _pct(agg['wearer_accuracy']):<10} {' '} "
         f"{_fmt_num(agg['mean_precision'])} {_fmt_num(agg['mean_recall'])} {_fmt_num(agg['mae_fraction'])} "
-        f"{_fmt_num(agg['mae_calories'], 0, 7)} {str(agg['n_pred_items']) + '/' + str(agg['n_truth_items']):>6}"
+        f"{_fmt_num(agg['kcal_agreement_mae'], 0, 7)} {str(agg['n_pred_items']) + '/' + str(agg['n_truth_items']):>6}"
     )
     lines.append("")
     lines.append(
@@ -790,8 +826,8 @@ def render_table(report: dict) -> str:
         f"micro P {_fmt_num(agg['micro_precision']).strip()} R {_fmt_num(agg['micro_recall']).strip()} "
         f"F1 {_fmt_num(agg['micro_f1']).strip()} "
         f"({agg['n_matched_items']} matched / {agg['n_pred_items']} pred / {agg['n_truth_items']} truth items) | "
-        f"MAE fraction {_fmt_num(agg['mae_fraction']).strip()} "
-        f"MAE kcal {_fmt_num(agg['mae_calories'], 0).strip()} over {agg['n_matched_pairs']} matched pairs | "
+        f"MAE fraction {_fmt_num(agg['mae_fraction']).strip()} over {agg['n_matched_pairs']} matched pairs, "
+        f"user-touched fractions {agg['n_user_touched_fractions']} | "
         f"item-scored {agg['n_items_scored']}, truth-undefined {agg['n_items_undefined']}, skipped {agg['n_skipped']}"
     )
     if agg.get("total_cost_usd") is not None:

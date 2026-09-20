@@ -6,6 +6,7 @@ import pytest
 from app.services.meal_state import DUPLICATE_WINDOW_MINUTES, PORTION_INCREASE_THRESHOLD
 from scripts.eval_episodes import (
     aggregate,
+    fraction_user_touched,
     items_from_parsed,
     match_items,
     normalize_name,
@@ -19,14 +20,17 @@ from scripts.eval_episodes import (
 T0 = datetime(2026, 9, 19, 12, 0, tzinfo=timezone.utc)
 
 
-def _item(name, fraction=1.0, calories=100, brand=None, source="model"):
-    return {
+def _item(name, fraction=1.0, calories=100, brand=None, source="model", model_fraction="unset"):
+    item = {
         "dish_name": name,
         "brand": brand,
         "source": source,
         "consumed_fraction": fraction,
         "nutrition_consumed": {"calories": calories},
     }
+    if model_fraction != "unset":
+        item["model_consumed_fraction"] = model_fraction
+    return item
 
 
 def _detection(name, portion=100, calories=100, brand=None, protein=5):
@@ -155,9 +159,42 @@ def test_score_episode_precision_recall_with_user_added_miss():
     assert sorted(s["fraction_abs_errors"]) == pytest.approx([0.0, 0.3])
     assert sorted(s["calorie_abs_errors"]) == pytest.approx([20.0, 50.0])
     assert s["mae_fraction"] == pytest.approx(0.15)
-    assert s["mae_calories"] == pytest.approx(35.0)
+    assert s["kcal_agreement_mae"] == pytest.approx(35.0)
+    assert "mae_calories" not in s
     # matches point at indexes in the ORIGINAL truth list
     assert {(m["pred_index"], m["truth_index"]) for m in s["matches"]} == {(0, 0), (1, 1)}
+    # no model_consumed_fraction on these truth items: the flag is undefined, not False
+    assert [m["fraction_user_touched"] for m in s["matches"]] == [None, None]
+    assert s["n_user_touched_fractions"] == 0
+
+
+def test_fraction_user_touched_only_when_off_the_snapped_step():
+    assert fraction_user_touched(_item("x", fraction=0.5, model_fraction=0.62)) is False   # accepted the snap
+    assert fraction_user_touched(_item("x", fraction=0.75, model_fraction=0.62)) is True   # moved one step up
+    assert fraction_user_touched(_item("x", fraction=0.0, model_fraction=0.125)) is False  # tie snaps low
+    assert fraction_user_touched(_item("x", fraction=0.25, model_fraction=0.125)) is True
+    assert fraction_user_touched(_item("x", fraction=1.0, model_fraction=1.0)) is False
+    # Undefined when the truth item never had a model fraction (user-added / legacy rows).
+    assert fraction_user_touched(_item("x", fraction=1.0)) is None
+    assert fraction_user_touched(_item("x", fraction=1.0, model_fraction=None)) is None
+    assert fraction_user_touched(_item("x", fraction=1.0, model_fraction="lots")) is None
+
+
+def test_score_episode_counts_user_touched_fractions_per_matched_pair():
+    truth = {
+        "wearer_eating": True,
+        "items": [
+            _item("latte", fraction=0.5, model_fraction=0.62),          # accepted the snapped 0.5
+            _item("croissant", fraction=1.0, model_fraction=0.4),       # moved 0.5 -> 1.0
+            _item("banana", fraction=1.0, source="user", model_fraction=None),
+            _item("water", fraction=0.25, model_fraction=0.9),          # moved 1.0 -> 0.25, but unmatched
+        ],
+    }
+    pred = {"wearer_eating": True, "items": [_item("latte", 0.5), _item("croissant", 0.5)]}
+    s = score_episode(truth, pred)
+    by_truth = {m["truth_index"]: m["fraction_user_touched"] for m in s["matches"]}
+    assert by_truth == {0: False, 1: True}
+    assert s["n_user_touched_fractions"] == 1   # only matched pairs count
 
 
 def test_score_episode_user_added_item_is_never_matched_even_if_named_alike():
@@ -177,7 +214,8 @@ def test_score_episode_both_empty_is_excluded_from_item_metrics():
     assert s["wearer_correct"] is True
     assert s["n_pred"] == 0 and s["n_truth"] == 0 and s["n_matched"] == 0
     assert s["mae_fraction"] is None
-    assert s["mae_calories"] is None
+    assert s["kcal_agreement_mae"] is None
+    assert s["n_user_touched_fractions"] == 0
 
 
 def test_score_episode_truth_items_undefined():
@@ -252,12 +290,12 @@ def test_aggregate_means_f1_micro_and_pooled_mae():
         {
             "wearer_correct": True, "item_status": "scored", "precision": 1.0, "recall": 0.5,
             "fraction_abs_errors": [0.1, 0.3], "calorie_abs_errors": [10, 30],
-            "n_pred": 2, "n_truth": 4, "n_matched": 2,
+            "n_pred": 2, "n_truth": 4, "n_matched": 2, "n_user_touched_fractions": 2,
         },
         {
             "wearer_correct": False, "item_status": "scored", "precision": 0.5, "recall": 1.0,
             "fraction_abs_errors": [0.2], "calorie_abs_errors": [50],
-            "n_pred": 2, "n_truth": 1, "n_matched": 1,
+            "n_pred": 2, "n_truth": 1, "n_matched": 1, "n_user_touched_fractions": 1,
         },
         {
             "wearer_correct": None, "item_status": "scored", "precision": None, "recall": 0.0,
@@ -291,8 +329,10 @@ def test_aggregate_means_f1_micro_and_pooled_mae():
     assert agg["micro_recall"] == pytest.approx(3 / 6)
     assert agg["micro_f1"] == pytest.approx(2 * 0.75 * 0.5 / 1.25)
     assert agg["mae_fraction"] == pytest.approx(0.2)  # pooled over 3 pairs
-    assert agg["mae_calories"] == pytest.approx(30.0)
+    assert agg["kcal_agreement_mae"] == pytest.approx(30.0)
+    assert "mae_calories" not in agg
     assert agg["n_matched_pairs"] == 3
+    assert agg["n_user_touched_fractions"] == 3
     assert agg["total_cost_usd"] == pytest.approx(0.03)
 
 
@@ -573,7 +613,11 @@ def test_render_table_has_rows_aggregate_and_anchoring_note():
     assert "1/-" in rows["cafe0000"] and "truth_items_undefined" in rows["cafe0000"]
     assert "ALL" in text and "wearer accuracy 100%" in text
     assert "micro P 1.00 R 1.00 F1 1.00 (1 matched / 1 pred / 1 truth items)" in text
-    assert "MAE kcal 50" in text
+    # kcal agreement is a table column, not a headline: it is not ground truth.
+    assert "kcalΔ" in text.splitlines()[3]
+    assert "MAE kcal" not in text and "MAEkc" not in text
+    assert rows["abcdef12"].split()[8] == "50"   # the kcalΔ cell (after episode date truth pred A P R MAEfr)
+    assert "over 1 matched pairs, user-touched fractions 0 |" in text
     assert "truth-undefined 1" in text
 
 
@@ -634,7 +678,8 @@ def test_run_from_logged_end_to_end(tmp_path):
         "episode_confirmations": [
             {"episode_id": ep_confirmed, "user_id": "u", "confirmed_at": "2026-09-19T13:00:00+00:00",
              "analysis_id": "seen",
-             "final_items": [_item("iced latte", 0.8, 120), _item("banana", 1.0, 105, source="user")],
+             "final_items": [_item("iced latte", 0.75, 120, model_fraction=0.6),
+                             _item("banana", 1.0, 105, source="user", model_fraction=None)],
              "dismiss_reason": None},
             {"episode_id": ep_not_eating, "user_id": "u", "confirmed_at": "2026-09-19T12:00:00+00:00",
              "final_items": [], "dismiss_reason": "not_eating"},
@@ -684,6 +729,11 @@ def test_run_from_logged_end_to_end(tmp_path):
     assert agg["wearer_accuracy"] == 1.0
     assert agg["micro_precision"] == 1.0 and agg["micro_recall"] == 0.5
     assert agg["total_cost_usd"] is None  # rerun only
+    # 0.6 snaps to 0.5 in the cart; the wearer confirmed 0.75 -> touched.
+    assert by_id[ep_confirmed]["matches"][0]["fraction_user_touched"] is True
+    assert agg["n_user_touched_fractions"] == 1
+    assert "kcal_agreement_mae" in agg and "mae_calories" not in agg
+    assert by_id[ep_confirmed]["truth"]["items"][0]["model_consumed_fraction"] == 0.6
 
     import json
     text = render_table(report) + json.dumps(report, default=str)

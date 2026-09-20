@@ -15,7 +15,8 @@ Every `episode_confirmations` row whose episode is `confirmed` or `dismissed`.
 | dismissed, `duplicate` / `false_positive` / `other` | undefined (excluded from wearer accuracy) | **unknown** (`null`) — the reason says nothing about what was on the table, so every item metric is undefined and the episode is left out of the item counts; listed with `truth_items_undefined` |
 
 `final_items` entries carry `source` (`model` or `user`), `dish_name`, `brand`,
-`consumed_fraction` and `nutrition_consumed`.
+`consumed_fraction`, `model_consumed_fraction` (the primary model's unsnapped
+fraction; `null` for user-added items) and `nutrition_consumed`.
 
 ## Modes
 
@@ -109,7 +110,20 @@ Per episode (also in the JSON under `episodes[].metrics`):
   (`source == "user"`) are never matched: the model did not predict them, so
   they count as misses. Undefined when there are no truth items.
 - **MAE-frac** — mean |pred − truth| `consumed_fraction` over matched pairs.
-- **MAE-kcal** — mean |pred − truth| consumed calories over matched pairs.
+- **kcal agreement** (`kcal_agreement_mae`, column `kcalΔ`) — mean |pred − truth|
+  consumed calories over matched pairs. **This is not ground truth.** For a
+  model item the truth calories are the primary model's own full-portion
+  estimate × the fraction the wearer confirmed; nobody weighed the food. Only
+  user-added items carry human-entered calories, and those are never matched.
+  Read it as "how far does this prediction sit from the primary provider's
+  portion estimate", which is why it is left out of the one-line summary.
+- **fraction_user_touched** (per matched pair, in `matches[]`) /
+  **n_user_touched_fractions** — whether the wearer moved the item's fraction
+  off the step the cart pre-selected. The cart only offers `0 / .25 / .5 / .75
+  / 1` and pre-selects the nearest step to the model's fraction (ties go to the
+  lower step), so a confirmed fraction equal to that snapped step is the wearer
+  accepting the model, not correcting it; only a different step counts as
+  touched. `null` when the truth item has no `model_consumed_fraction`.
 
 Items are matched greedily, best pair first, one-to-one, on
 `difflib.SequenceMatcher` ratio of normalized names (lowercase, punctuation
@@ -130,10 +144,12 @@ Aggregate:
   denominator-immune view: an episode where the model said nothing contributes
   its truth items to the recall denominator and nothing to precision, so
   "predict nothing" cannot buy precision.
-- **MAE fraction / MAE kcal** pooled over every matched pair.
+- **MAE fraction / kcal agreement** pooled over every matched pair;
+  `n_user_touched_fractions` pooled over the same pairs.
 - Counts: `n_episodes`, `n_wearer_scored`, `n_items_scored`,
   `n_items_undefined`, `n_pred_items`, `n_truth_items`, `n_matched_items`,
-  `n_anchored`, `n_skipped`; `total_cost_usd` (rerun mode only).
+  `n_matched_pairs`, `n_user_touched_fractions`, `n_anchored`, `n_skipped`;
+  `total_cost_usd` (rerun mode only).
 
 Episodes with no prediction (`no_logged_analysis`, `no_sampled_frames`, a
 provider error) are listed as `skipped` and excluded from every aggregate.
@@ -153,12 +169,28 @@ failed that time). The fair comparisons are:
 - a `--provider openai` rerun (independent sample of the same model),
 - `--baseline legacy` (the old per-photo system).
 
+## Caveats
+
+- **Item names favour the primary provider.** Truth dish names are whatever
+  the primary provider's cart said unless the wearer renamed the item, so item
+  P/R is biased toward the primary provider and toward the legacy baseline
+  (same model family, same naming habits). A shadow provider that calls the
+  same food "flat white" instead of "latte" is scored as a miss plus a false
+  positive. Week-1 practice: before drawing any provider verdict, open the JSON
+  and manually audit the unmatched pairs (`episodes[].pred.items` /
+  `episodes[].truth.items` minus `episodes[].matches`) — most "misses" on a
+  new provider are naming, not detection.
+- **Truth is anchored to what the wearer saw** — see the section above.
+- **kcal agreement is not accuracy** — see Metrics.
+
 ## Output
 
 A fixed-width table on stdout: one row per episode (8-char episode id, date,
-truth eating, predicted eating, `A` if anchored, P, R, MAE-frac, MAE-kcal,
+truth eating, predicted eating, `A` if anchored, P, R, MAE-frac, `kcalΔ`,
 predicted/truth item counts — `n/-` when truth items are undefined) plus an
-`ALL` row, then a one-line summary with both the mean and the micro metrics. `--out FILE.json` writes
+`ALL` row, then a one-line summary with the mean and micro item metrics, the
+fraction MAE and the user-touched fraction count (kcal agreement is table-only,
+see Metrics). `--out FILE.json` writes
 `{"config", "aggregate", "episodes": [{"episode_id", "truth", "pred",
 "matches", "metrics"}]}`. Neither output contains raw model text, evidence
 strings or storage paths.
