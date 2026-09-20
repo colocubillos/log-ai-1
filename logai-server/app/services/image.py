@@ -1,6 +1,7 @@
 """Image processing: EXIF stripping, compression, upload to Supabase Storage."""
 import io
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps, ImageStat
+import statistics
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 from app.core.supabase import get_supabase_client
 from app.utils.storage import MEAL_PHOTOS_BUCKET, photo_storage_path
 
@@ -63,7 +64,12 @@ def sharpness_score(image_bytes: bytes) -> float:
         if w <= 2 or h <= 2:
             return 0.0
         lap = lap.crop((1, 1, w - 1, h - 1))
-        variance = ImageStat.Stat(lap).var[0]
+        # Population variance of the raw Laplacian values. (ImageStat.var on
+        # an "I" image is the variance of a 256-bin histogram scaled to the
+        # image's own extrema, which normalizes blur away — never use it.)
+        # get_flattened_data replaces getdata (deprecated in Pillow 12).
+        pixels = getattr(lap, "get_flattened_data", lap.getdata)()
+        variance = statistics.pvariance(pixels)
         return float(max(0.0, variance))
     except Exception:
         return 0.0

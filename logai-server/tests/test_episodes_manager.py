@@ -81,6 +81,11 @@ def _conditional_update(sb):
     return sb.episodes.update.return_value.eq.return_value.eq.return_value.execute
 
 
+def _claim_update(sb):
+    # finalize_episode claim: update({analysis_attempts}).eq(id).eq(state).eq(attempts).execute()
+    return sb.episodes.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute
+
+
 def _photos_by_episode(sb):
     # close_episode recount: select("id").eq(episode_id).execute()
     return sb.photos.select.return_value.eq.return_value.execute
@@ -260,6 +265,44 @@ def test_open_episode_recovers_from_unique_violation_by_attaching_to_winner(sb):
     assert _photo_update_payloads(sb) == [{"episode_id": "ep-winner"}]
 
 
+def test_open_episode_retries_once_when_winner_closed_before_attach(sb):
+    dup = APIError({"code": "23505", "message": "dup", "hint": None, "details": None})
+    sb.episodes.insert.return_value.execute.side_effect = [dup, _result([_episode(id="ep-retry", frame_count=1)])]
+    _open_episode_query(sb).return_value = _result([_episode(id="ep-winner")])
+    _conditional_update(sb).return_value = _result([])  # winner no longer open
+
+    episode = open_episode(USER, PHOTO, NOW)
+
+    assert episode["id"] == "ep-retry"
+    assert sb.episodes.insert.call_count == 2
+    assert _photo_update_payloads(sb) == [{"episode_id": "ep-retry"}]
+
+
+def test_open_episode_retries_once_when_winner_vanished_before_refetch(sb):
+    dup = APIError({"code": "23505", "message": "dup", "hint": None, "details": None})
+    sb.episodes.insert.return_value.execute.side_effect = [dup, _result([_episode(id="ep-retry", frame_count=1)])]
+    _open_episode_query(sb).return_value = _result([])
+
+    episode = open_episode(USER, PHOTO, NOW)
+
+    assert episode["id"] == "ep-retry"
+    sb.episodes.update.assert_not_called()
+    assert _photo_update_payloads(sb) == [{"episode_id": "ep-retry"}]
+
+
+def test_open_episode_raises_after_second_lost_race_so_photo_is_marked_failed(sb):
+    dup = APIError({"code": "23505", "message": "dup", "hint": None, "details": None})
+    sb.episodes.insert.return_value.execute.side_effect = [dup, dup]
+    _open_episode_query(sb).return_value = _result([_episode(id="ep-winner")])
+    _conditional_update(sb).return_value = _result([])
+
+    with pytest.raises(RuntimeError, match="episode attach race"):
+        open_episode(USER, PHOTO, NOW)
+
+    assert sb.episodes.insert.call_count == 2  # bounded: no third attempt
+    sb.photos.update.assert_not_called()  # never linked to a closed episode
+
+
 def test_open_episode_reraises_other_api_errors(sb):
     sb.episodes.insert.return_value.execute.side_effect = APIError(
         {"code": "23503", "message": "fk", "hint": None, "details": None}
@@ -325,16 +368,53 @@ def test_finalize_episode_noop_when_missing(sb):
     sb.episodes.update.assert_not_called()
 
 
+def test_finalize_episode_claims_by_conditional_attempts_bump_before_any_work(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=2)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
+    _conditional_update(sb).return_value = _result([_episode(state="closed", sampled_photo_ids=["p1", "p2", "p3"])])
+
+    finalize_episode("ep-1")
+
+    payloads = _episode_update_payloads(sb)
+    assert payloads[0] == {"analysis_attempts": 2}
+    claim_chain = sb.episodes.update.return_value.eq.return_value.eq.return_value
+    assert claim_chain.eq.call_args.args == ("analysis_attempts", 1)
+    assert payloads[1] == {"sampled_photo_ids": ["p1", "p2", "p3"]}
+
+
+def test_finalize_episode_second_worker_loses_claim_and_does_no_sampling_write(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=0)])
+    _claim_update(sb).side_effect = [
+        _result([_episode(state="closed", frame_count=3, analysis_attempts=1)]),
+        _result([]),  # second caller: another worker already bumped attempts
+    ]
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
+    _conditional_update(sb).return_value = _result([_episode(state="closed", sampled_photo_ids=["p1", "p2", "p3"])])
+
+    first = finalize_episode("ep-1")
+    second = finalize_episode("ep-1")
+
+    assert first is not None
+    assert second is None
+    sampling_writes = [p for p in _episode_update_payloads(sb) if "sampled_photo_ids" in p]
+    assert len(sampling_writes) == 1
+    assert sb.photos.select.call_count == 1  # photos read once, by the winner only
+
+
 def test_finalize_episode_dismisses_below_min_frames_without_touching_photos(sb):
     _episode_by_id_query(sb).return_value = _result(
         [_episode(state="closed", frame_count=settings.episode_min_frames - 1)]
+    )
+    _claim_update(sb).return_value = _result(
+        [_episode(state="closed", frame_count=settings.episode_min_frames - 1, analysis_attempts=1)]
     )
     _conditional_update(sb).return_value = _result([_episode(state="dismissed")])
 
     result = finalize_episode("ep-1")
 
     assert result["state"] == "dismissed"
-    assert _episode_update_payloads(sb) == [{"state": "dismissed"}]
+    assert _episode_update_payloads(sb) == [{"analysis_attempts": 1}, {"state": "dismissed"}]
     update_chain = sb.episodes.update.return_value
     assert update_chain.eq.call_args.args == ("id", "ep-1")
     assert update_chain.eq.return_value.eq.call_args.args == ("state", "closed")
@@ -344,6 +424,7 @@ def test_finalize_episode_dismisses_below_min_frames_without_touching_photos(sb)
 
 def test_finalize_episode_persists_sampled_ids_and_stays_closed_without_hook(sb):
     _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
     _photos_ordered(sb).return_value = _result([
         {"id": "p1", "sharpness": 100.0},
         {"id": "p2", "sharpness": 90.0},
@@ -356,12 +437,13 @@ def test_finalize_episode_persists_sampled_ids_and_stays_closed_without_hook(sb)
     result = finalize_episode("ep-1")
 
     assert result["state"] == "closed"
-    assert _episode_update_payloads(sb) == [{"sampled_photo_ids": ["p1", "p2", "p3"]}]
+    assert _episode_update_payloads(sb) == [{"analysis_attempts": 1}, {"sampled_photo_ids": ["p1", "p2", "p3"]}]
     assert sb.episodes.update.return_value.eq.return_value.eq.call_args.args == ("state", "closed")
 
 
 def test_finalize_episode_hands_closed_episode_to_run_analysis_hook(sb):
     _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
     _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
     persisted = _episode(state="closed", frame_count=3, sampled_photo_ids=["p1", "p2", "p3"])
     _conditional_update(sb).return_value = _result([persisted])
@@ -375,6 +457,7 @@ def test_finalize_episode_hands_closed_episode_to_run_analysis_hook(sb):
 
 def test_finalize_episode_returns_none_when_sampled_update_lost_race(sb):
     _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
     _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
     _conditional_update(sb).return_value = _result([])
     hook = MagicMock()

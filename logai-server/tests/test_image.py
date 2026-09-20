@@ -1,7 +1,8 @@
 import io
+import random
 
 import pytest
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 from app.services.image import strip_exif_and_compress, sharpness_score, MAX_DIMENSION
 
@@ -63,11 +64,24 @@ def test_strip_exif_and_compress_applies_orientation_before_stripping():
 
 # --- sharpness_score ---------------------------------------------------------------
 
-def _detailed_image(size=(400, 400)) -> Image.Image:
-    """High-frequency checkerboard: lots of edges for the Laplacian to see."""
-    img = Image.new("L", size)
+def _detailed_image(size=(256, 256)) -> Image.Image:
+    """Non-periodic test scene: horizontal gradient, filled circles and
+    rectangles of varying gray, plus deterministic pixel noise. Blur must
+    lower its Laplacian variance monotonically (a periodic checkerboard is
+    a degenerate case that a range-normalized metric can pass by accident)."""
     w, h = size
-    img.putdata([255 if ((x // 8) + (y // 8)) % 2 else 0 for y in range(h) for x in range(w)])
+    img = Image.new("L", size)
+    img.putdata([int(x * 255 / (w - 1)) for y in range(h) for x in range(w)])
+    draw = ImageDraw.Draw(img)
+    rng = random.Random(0)
+    for _ in range(12):
+        x, y, r = rng.randrange(w), rng.randrange(h), rng.randrange(8, 40)
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=rng.randrange(256))
+    for _ in range(6):
+        x, y = rng.randrange(w - 56), rng.randrange(h - 56)
+        draw.rectangle((x, y, x + rng.randrange(10, 50), y + rng.randrange(10, 50)), fill=rng.randrange(256))
+    pixels = list(img.get_flattened_data())
+    img.putdata([max(0, min(255, v + rng.randint(-12, 12))) for v in pixels])
     return img.convert("RGB")
 
 
@@ -77,16 +91,34 @@ def _png_bytes(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
+def _scores_by_blur_radius(img: Image.Image, radii=(0, 1, 2, 4)) -> list[float]:
+    return [
+        sharpness_score(_png_bytes(img if r == 0 else img.filter(ImageFilter.GaussianBlur(radius=r))))
+        for r in radii
+    ]
+
+
+def test_sharpness_score_strictly_decreases_with_blur_radius():
+    scores = _scores_by_blur_radius(_detailed_image())
+
+    assert scores[0] > 0
+    for sharper, blurrier in zip(scores, scores[1:]):
+        assert blurrier < sharper, scores
+    assert scores[1] < scores[0] * 0.5  # radius-1 blur is already a clear drop
+
+
 def test_sharpness_score_blurred_copy_scores_lower_than_original():
     original = _detailed_image()
     blurred = original.filter(ImageFilter.GaussianBlur(radius=6))
 
-    sharp_score = sharpness_score(_png_bytes(original))
-    blur_score = sharpness_score(_png_bytes(blurred))
+    assert sharpness_score(_png_bytes(blurred)) < sharpness_score(_png_bytes(original)) * 0.5
 
-    assert sharp_score > 0
-    assert blur_score < sharp_score
-    assert blur_score < sharp_score * 0.5  # a heavy blur is a clear drop, not noise
+
+def test_sharpness_score_lower_contrast_scores_lower():
+    original = _detailed_image()
+    half_contrast = ImageEnhance.Contrast(original).enhance(0.5)
+
+    assert sharpness_score(_png_bytes(half_contrast)) < sharpness_score(_png_bytes(original))
 
 
 def test_sharpness_score_solid_color_is_zero():

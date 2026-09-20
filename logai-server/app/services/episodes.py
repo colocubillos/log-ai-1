@@ -147,12 +147,16 @@ def open_episode(
     photo_id: str,
     taken_at: datetime,
     source: str = MealSource.NECKLACE,
+    _retry: bool = True,
 ) -> dict:
     """Open a new episode seeded with `photo_id` as its first frame.
 
     If another worker opened one concurrently (unique violation on the
     one-open-per-user index) the winner is re-fetched and the frame is
-    attached to it instead."""
+    attached to it instead. If the winner has already closed again by then
+    (double race) the whole open is retried once; a second failure raises
+    RuntimeError so the caller marks the photo FAILED rather than silently
+    dropping the frame."""
     sb = get_supabase_client()
     stamp = _iso(taken_at)
     try:
@@ -171,12 +175,15 @@ def open_episode(
     except APIError as e:
         if not _is_unique_violation(e):
             raise
-        logger.info("Episode open for user %s lost the race; re-fetching", user_id)
+        logger.info("Photo %s: episode open lost the race; re-fetching", photo_id)
         existing = get_open_episode(user_id)
-        if existing is None:
-            raise
-        attached = attach_frame(existing, photo_id, taken_at)
-        return attached or existing
+        if existing is not None:
+            attached = attach_frame(existing, photo_id, taken_at)
+            if attached is not None:
+                return attached
+        if _retry:
+            return open_episode(user_id, photo_id, taken_at, source, _retry=False)
+        raise RuntimeError("episode attach race")
 
     episode = res.data[0]
     sb.table(PHOTOS_TABLE).update({"episode_id": episode["id"]}).eq("id", photo_id).execute()
@@ -312,11 +319,30 @@ def finalize_episode(
     `run_analysis(episode) -> episode | None` is the B3 hook: it receives the
     closed episode (with sampled_photo_ids) and owns closed -> analyzed.
     Without it the episode stays `closed`. Returns None when the episode is
-    not in `closed` state (or another worker transitioned it first)."""
+    not in `closed` state, or when another worker has already claimed it.
+
+    Claim: the episode is claimed by a conditional bump of analysis_attempts
+    (n -> n+1, matched on state=closed and analysis_attempts=n). A
+    handle_frame-triggered finalize and a close-stale retry racing on the
+    same episode can therefore never both proceed past this point."""
     sb = get_supabase_client()
     episode = get_episode(episode_id)
     if episode is None or episode.get("state") != EpisodeState.CLOSED:
         return None
+
+    attempts = int(episode.get("analysis_attempts") or 0)
+    claim = (
+        sb.table(EPISODES_TABLE)
+        .update({"analysis_attempts": attempts + 1})
+        .eq("id", episode_id)
+        .eq("state", EpisodeState.CLOSED)
+        .eq("analysis_attempts", attempts)
+        .execute()
+    )
+    if not claim.data:
+        logger.info("Episode %s: already claimed by another worker", episode_id)
+        return None
+    episode = claim.data[0]
 
     if int(episode.get("frame_count") or 0) < settings.episode_min_frames:
         res = (
@@ -344,7 +370,9 @@ def finalize_episode(
     episode = res.data[0]
 
     # B3: run analysis providers here — closed -> analyzed (or stays closed
-    # for the cron retry when every provider fails).
+    # for the cron retry when every provider fails). The analysis_attempts
+    # claim above is the idempotency gate: exactly one worker reaches this
+    # line per attempt, so B3 must not add its own bump.
     if run_analysis is not None:
         return run_analysis(episode)
     return episode
