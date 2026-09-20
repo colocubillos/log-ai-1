@@ -1,6 +1,12 @@
 # Cron fallback for the eating-episode pipeline: every 10 minutes ask the API
-# to close idle open episodes and re-finalize closed ones whose analysis is
-# still pending. The API authenticates the call with X-Cron-Secret.
+# to close idle / over-cap open episodes and re-finalize closed ones whose
+# analysis is still pending. The API authenticates the call with X-Cron-Secret.
+#
+# NOTE: GitHub only runs scheduled workflows from the repository's DEFAULT
+# branch. This file must exist on `main` (merged, not just on a feature
+# branch) or the schedule never fires. Manual fallback while it does not:
+#   curl -X POST "$API_URL/api/v1/episodes/close-stale" -H "X-Cron-Secret: $CRON_SECRET"
+# (see docs/EPISODES.md).
 #
 # Repository secrets:
 #   API_URL      - base URL of the deployed API, no trailing slash
@@ -23,7 +29,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Check secrets are configured
+        run: |
+          if [ -z "${{ secrets.API_URL }}" ]; then
+            echo "::error::Repository secret API_URL is empty — set it in Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+          if [ -z "${{ secrets.CRON_SECRET }}" ]; then
+            echo "::error::Repository secret CRON_SECRET is empty — it must equal the server's CRON_SECRET"
+            exit 1
+          fi
       - name: Close stale episodes
         run: |
-          curl -fsS -X POST "${{ secrets.API_URL }}/api/v1/episodes/close-stale" \
+          curl -fsS --retry 2 --max-time 60 -X POST "${{ secrets.API_URL }}/api/v1/episodes/close-stale" \
             -H "X-Cron-Secret: ${{ secrets.CRON_SECRET }}"
