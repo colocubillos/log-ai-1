@@ -2,21 +2,73 @@ import logging
 from datetime import datetime, timezone
 
 import bcrypt
+import jwt
 from fastapi import Depends, Header, Request
-from jose import jwt, JWTError
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.core.supabase import get_supabase_client
 
 logger = logging.getLogger(__name__)
 
+_jwks_client: jwt.PyJWKClient | None = None
+
+
+def _get_jwks_client() -> jwt.PyJWKClient:
+    """Lazily build (and cache) the JWKS client so importing this module never
+    touches the network. The client caches keys for an hour, so a JWKS fetch
+    happens once per hour, not once per request."""
+    global _jwks_client
+    if _jwks_client is None:
+        _jwks_client = jwt.PyJWKClient(
+            f"{settings.supabase_url}/auth/v1/.well-known/jwks.json",
+            cache_keys=True,
+            lifespan=3600,
+        )
+    return _jwks_client
+
 
 def verify_jwt(token: str) -> dict:
-    """Verify a Supabase JWT and return its payload."""
+    """Verify a Supabase JWT and return its payload.
+
+    Supports both legacy HS256 shared-secret projects and modern Supabase
+    projects that sign tokens asymmetrically (ES256) and publish their
+    public keys via JWKS.
+    """
     try:
-        payload = jwt.decode(token, settings.supabase_jwt_secret, algorithms=["HS256"], options={"verify_aud": False})
-        return payload
-    except JWTError as e:
+        header = jwt.get_unverified_header(token)
+        alg = header.get("alg")
+
+        if alg == "HS256":
+            if not settings.supabase_jwt_secret:
+                raise AppException(401, "Invalid or expired token")
+            payload = jwt.decode(
+                token,
+                settings.supabase_jwt_secret,
+                algorithms=["HS256"],
+                options={"verify_aud": False},
+            )
+            return payload
+
+        if alg and alg != "none":
+            signing_key = _get_jwks_client().get_signing_key_from_jwt(token)
+            decode_kwargs = {"options": {"verify_aud": False}}
+            if settings.supabase_jwt_issuer_check:
+                decode_kwargs["issuer"] = f"{settings.supabase_url}/auth/v1"
+            payload = jwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["ES256"],
+                **decode_kwargs,
+            )
+            return payload
+
+        raise AppException(401, "Invalid or expired token")
+    except AppException:
+        raise
+    except Exception as e:
+        # Covers jwt.PyJWTError (bad signature, expired, wrong issuer, ...),
+        # jwt.exceptions.PyJWKClientError, network errors fetching the JWKS,
+        # and any other malformed-token surprise. Never leak the reason.
         raise AppException(401, "Invalid or expired token") from e
 
 

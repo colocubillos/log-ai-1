@@ -5,7 +5,8 @@ class Settings(BaseSettings):
     supabase_url: str
     supabase_anon_key: str
     supabase_service_role_key: str
-    supabase_jwt_secret: str
+    supabase_jwt_secret: str | None = None
+    supabase_jwt_issuer_check: bool = True
     openai_api_key: str
     port: int = 8080
 
