@@ -20,6 +20,10 @@ const DISMISS_REASONS: { value: DismissReason; label: string }[] = [
   { value: "other", label: "Other" },
 ];
 
+function dismissReasonLabel(reason: string | null | undefined): string {
+  return DISMISS_REASONS.find((r) => r.value === reason)?.label ?? "Not eating";
+}
+
 function snapFraction(value: number): number {
   return FRACTION_OPTIONS.reduce((closest, candidate) =>
     Math.abs(candidate - value) < Math.abs(closest - value) ? candidate : closest
@@ -117,6 +121,9 @@ export default function EpisodeDetailPage() {
   const keptCount = items.filter((i) => i.keep).length;
   const confirmCount = keptCount + added.length;
   const readOnly = episode ? episode.state !== "analyzed" : false;
+  const canConfirm = episode?.state === "analyzed";
+  const canDismiss = episode?.state === "analyzed" || episode?.state === "closed";
+  const hasEmptyKeptName = items.some((i) => i.keep && i.dish_name.trim().length === 0);
 
   function updateItem(index: number, patch: Partial<CartRowState>) {
     setItems((prev) => prev.map((i) => (i.index === index ? { ...i, ...patch } : i)));
@@ -140,12 +147,19 @@ export default function EpisodeDetailPage() {
     setSubmitError(null);
     try {
       const token = await getAccessToken();
-      const confirmItems: ConfirmItem[] = items.map((i) => ({
-        index: i.index,
-        keep: i.keep,
-        consumed_fraction: i.consumed_fraction,
-        dish_name: i.dish_name,
-      }));
+      const confirmItems: ConfirmItem[] = items.map((i) => {
+        const modelDishName = cartByIndex.get(i.index)?.dish_name;
+        const trimmedName = i.dish_name.trim();
+        // Omit dish_name when blank (server keeps the model's name) or
+        // unchanged from the model's value — only send real overrides.
+        const includeName = trimmedName.length > 0 && trimmedName !== modelDishName;
+        return {
+          index: i.index,
+          keep: i.keep,
+          consumed_fraction: i.consumed_fraction,
+          ...(includeName ? { dish_name: trimmedName } : {}),
+        };
+      });
       const addedItems: AddedItem[] = added
         .filter((a) => a.dish_name.trim().length > 0)
         .map((a) => ({
@@ -234,7 +248,7 @@ export default function EpisodeDetailPage() {
 
       {episode.frames.length > 0 && (
         <div className="flex snap-x gap-2 overflow-x-auto pb-2">
-          {episode.frames.map((frame) => {
+          {episode.frames.map((frame, i) => {
             const caption = firstFrameTakenAt
               ? formatOffset(frame.taken_at, firstFrameTakenAt)
               : "";
@@ -242,7 +256,7 @@ export default function EpisodeDetailPage() {
               // eslint-disable-next-line @next/next/no-img-element
               <img
                 src={frame.url}
-                alt=""
+                alt={`Frame ${i + 1} at ${caption}`}
                 className="h-28 w-auto snap-start rounded"
               />
             ) : (
@@ -264,66 +278,113 @@ export default function EpisodeDetailPage() {
         </div>
       )}
 
-      <div className="space-y-3">
-        {items.map((item) => {
-          const cartItem = cartByIndex.get(item.index);
-          if (!cartItem) return null;
-          const modelHint = `model: ${Math.round(cartItem.consumed_fraction * 100)}%`;
-          const consumedCalories = Math.round(
-            cartItem.nutrition_full_portion.calories * item.consumed_fraction
-          );
-          return (
-            <div
-              key={item.index}
-              className={`rounded-lg border border-gray-800 p-3 ${
-                !item.keep ? "opacity-50" : ""
-              }`}
-            >
-              <div className="flex items-start gap-3">
-                <input
-                  type="checkbox"
-                  checked={item.keep}
-                  disabled={readOnly}
-                  onChange={(e) => updateItem(item.index, { keep: e.target.checked })}
-                  className="mt-1.5"
-                />
-                <div className="flex-1 space-y-1">
-                  <input
-                    type="text"
-                    value={item.dish_name}
-                    disabled={readOnly}
-                    onChange={(e) => updateItem(item.index, { dish_name: e.target.value })}
-                    className={`w-full rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm ${
-                      !item.keep ? "line-through" : ""
-                    }`}
-                  />
-                  <p className="text-xs text-gray-500">
-                    {[cartItem.brand, cartItem.portion_size_start].filter(Boolean).join(" · ")}
+      {episode.state === "dismissed" ? (
+        <div className="rounded-lg border border-gray-800 p-3 text-sm text-gray-300">
+          Dismissed — {dismissReasonLabel(episode.confirmation?.dismiss_reason)}
+        </div>
+      ) : episode.state === "confirmed" && episode.confirmation ? (
+        <div className="space-y-3">
+          {episode.confirmation.final_items.map((fi, i) => (
+            <div key={i} className="rounded-lg border border-gray-800 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium">{fi.dish_name}</span>
+                {fi.source === "user" && (
+                  <span className="rounded-full bg-blue-900 px-2 py-0.5 text-xs text-blue-300">
+                    you added
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-gray-400">
+                {Math.round(fi.consumed_fraction * 100)}% ·{" "}
+                {Math.round(fi.nutrition_consumed.calories)} cal
+              </p>
+            </div>
+          ))}
+          {episode.confirmation.removed_item_indexes.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-xs text-gray-500">Removed</p>
+              {episode.confirmation.removed_item_indexes.map((idx) => {
+                const cartItem = cartByIndex.get(idx);
+                if (!cartItem) return null;
+                return (
+                  <p key={idx} className="text-sm text-gray-500 line-through">
+                    {cartItem.dish_name}
                   </p>
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={item.consumed_fraction}
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {items.map((item) => {
+            const cartItem = cartByIndex.get(item.index);
+            if (!cartItem) return null;
+            const modelHint = `model: ${Math.round(cartItem.consumed_fraction * 100)}%`;
+            const consumedCalories = Math.round(
+              cartItem.nutrition_full_portion.calories * item.consumed_fraction
+            );
+            const displayName = item.dish_name || cartItem.dish_name;
+            const nameIsEmpty = item.keep && item.dish_name.trim().length === 0;
+            return (
+              <div
+                key={item.index}
+                className={`rounded-lg border border-gray-800 p-3 ${
+                  !item.keep ? "opacity-50" : ""
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <input
+                    type="checkbox"
+                    checked={item.keep}
+                    disabled={readOnly}
+                    onChange={(e) => updateItem(item.index, { keep: e.target.checked })}
+                    aria-label={`Keep ${displayName}`}
+                    className="mt-1.5"
+                  />
+                  <div className="flex-1 space-y-1">
+                    <input
+                      type="text"
+                      value={item.dish_name}
                       disabled={readOnly}
-                      onChange={(e) =>
-                        updateItem(item.index, { consumed_fraction: Number(e.target.value) })
-                      }
-                      className="rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm"
-                    >
-                      {FRACTION_OPTIONS.map((f) => (
-                        <option key={f} value={f}>
-                          {Math.round(f * 100)}%
-                        </option>
-                      ))}
-                    </select>
-                    <span className="text-xs text-gray-500">{modelHint}</span>
+                      onChange={(e) => updateItem(item.index, { dish_name: e.target.value })}
+                      aria-label={`Dish name for item ${item.index + 1}`}
+                      className={`w-full rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm ${
+                        !item.keep ? "line-through" : ""
+                      }`}
+                    />
+                    {nameIsEmpty && (
+                      <p className="text-xs text-red-400">Dish name can&apos;t be empty</p>
+                    )}
+                    <p className="text-xs text-gray-500">
+                      {[cartItem.brand, cartItem.portion_size_start].filter(Boolean).join(" · ")}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={item.consumed_fraction}
+                        disabled={readOnly}
+                        onChange={(e) =>
+                          updateItem(item.index, { consumed_fraction: Number(e.target.value) })
+                        }
+                        aria-label={`Amount eaten of ${displayName}`}
+                        className="rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm"
+                      >
+                        {FRACTION_OPTIONS.map((f) => (
+                          <option key={f} value={f}>
+                            {Math.round(f * 100)}%
+                          </option>
+                        ))}
+                      </select>
+                      <span className="text-xs text-gray-500">{modelHint}</span>
+                    </div>
+                    <p className="text-xs text-gray-400">{consumedCalories} cal</p>
                   </div>
-                  <p className="text-xs text-gray-400">{consumedCalories} cal</p>
                 </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       {!readOnly && (
         <div className="space-y-3">
@@ -336,6 +397,7 @@ export default function EpisodeDetailPage() {
                     placeholder="Dish name"
                     value={row.dish_name}
                     onChange={(e) => updateAdded(idx, { dish_name: e.target.value })}
+                    aria-label="Added item name"
                     className="w-full rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm"
                   />
                   <button
@@ -351,6 +413,7 @@ export default function EpisodeDetailPage() {
                     onChange={(e) =>
                       updateAdded(idx, { consumed_fraction: Number(e.target.value) })
                     }
+                    aria-label="Amount eaten of added item"
                     className="rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm"
                   >
                     {FRACTION_OPTIONS.map((f) => (
@@ -364,6 +427,7 @@ export default function EpisodeDetailPage() {
                     placeholder="calories (optional)"
                     value={row.calories}
                     onChange={(e) => updateAdded(idx, { calories: e.target.value })}
+                    aria-label="Calories of added item"
                     className="w-36 rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm"
                   />
                 </div>
@@ -379,7 +443,7 @@ export default function EpisodeDetailPage() {
         </div>
       )}
 
-      {readOnly && episode.state === "open" && (
+      {episode.state === "open" && (
         <button
           onClick={handleFinishNow}
           disabled={submitting}
@@ -405,16 +469,23 @@ export default function EpisodeDetailPage() {
 
       {submitError && <p className="text-sm text-red-400">{submitError}</p>}
 
-      {!readOnly && (
+      {(canConfirm || canDismiss) && (
         <div className="fixed inset-x-0 bottom-0 border-t border-gray-800 bg-gray-950 p-4">
           <div className="mx-auto max-w-md space-y-2">
-            <button
-              onClick={handleConfirm}
-              disabled={submitting || confirmCount === 0}
-              className="w-full rounded bg-white py-2 text-sm font-medium text-black disabled:opacity-50"
-            >
-              Confirm {confirmCount} items
-            </button>
+            {episode.state === "closed" && (
+              <p className="text-xs text-amber-400">
+                Analysis pending — you can dismiss if you weren&apos;t eating.
+              </p>
+            )}
+            {canConfirm && (
+              <button
+                onClick={handleConfirm}
+                disabled={submitting || confirmCount === 0 || hasEmptyKeptName}
+                className="w-full rounded bg-white py-2 text-sm font-medium text-black disabled:opacity-50"
+              >
+                Confirm {confirmCount} items
+              </button>
+            )}
             <div className="flex items-center gap-2">
               <button
                 onClick={handleDismiss}
@@ -426,6 +497,7 @@ export default function EpisodeDetailPage() {
               <select
                 value={dismissReason}
                 onChange={(e) => setDismissReason(e.target.value as DismissReason)}
+                aria-label="Dismiss reason"
                 className="rounded border border-gray-700 bg-gray-900 px-2 py-2 text-sm"
               >
                 {DISMISS_REASONS.map((r) => (

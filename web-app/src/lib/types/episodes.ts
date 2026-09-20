@@ -62,6 +62,29 @@ export interface EpisodeSummary {
   meal_id: string | null;
 }
 
+// Shape of one entry in EpisodeConfirmationView.final_items, as written by
+// logai-server's _build_final_items (app/routers/episodes.py). The Python
+// model types this loosely as list[dict] since it's stored as-is in jsonb;
+// this interface documents the fields that are actually always present.
+export interface FinalItem {
+  source: "model" | "user";
+  index: number | null;
+  dish_name: string;
+  brand: string | null;
+  consumed_fraction: number;
+  model_consumed_fraction: number | null;
+  nutrition_consumed: NutritionBlockResponse;
+  detection_method: string;
+}
+
+export interface EpisodeConfirmationView {
+  final_items: FinalItem[];
+  removed_item_indexes: number[];
+  adjusted: boolean;
+  dismiss_reason: string | null;
+  confirmed_at: string;
+}
+
 export interface EpisodeDetail extends EpisodeSummary {
   frames: EpisodeFrame[];
   cart: EpisodeCartItem[];
@@ -71,6 +94,7 @@ export interface EpisodeDetail extends EpisodeSummary {
   model: string | null;
   prompt_version: string | null;
   analyses: EpisodeAnalysisSummary[];
+  confirmation: EpisodeConfirmationView | null;
 }
 
 export interface EpisodeListResponse {
