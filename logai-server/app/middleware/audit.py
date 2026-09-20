@@ -15,6 +15,9 @@ AUDITED_PREFIXES = (
     "/api/v1/uploads",
     "/api/v1/episodes",
 )
+# Machine-to-machine routes under an audited prefix that carry no user data;
+# auditing them every few minutes would only drown the log in cron noise.
+UNAUDITED_PATHS = ("/api/v1/episodes/close-stale",)
 
 
 def _write_audit_row(user_id, action, table_name, ip_address, user_agent):
@@ -35,7 +38,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
         # Only audit confidential routes
         path = request.url.path
-        if not any(path.startswith(p) for p in AUDITED_PREFIXES):
+        if path in UNAUDITED_PATHS or not any(path.startswith(p) for p in AUDITED_PREFIXES):
             return response
 
         # Extract user from already-processed auth (best effort)

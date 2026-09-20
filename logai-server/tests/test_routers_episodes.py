@@ -21,6 +21,9 @@ from app.main import app
 from app.services.episode_analysis import derive_consumed
 
 client = TestClient(app)
+# Starlette re-raises after the bare-Exception handler has produced the 500;
+# this client inspects the response the caller actually sees.
+error_client = TestClient(app, raise_server_exceptions=False)
 
 USER_ID = "user-1"
 OTHER_USER_ID = "user-2"
@@ -29,6 +32,7 @@ EPISODE_ID_2 = "22222222-2222-4222-8222-222222222222"
 ANALYSIS_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 SHADOW_ANALYSIS_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 MEAL_ID = "33333333-3333-4333-8333-333333333333"
+CONFIRMATION_ID = "55555555-5555-4555-8555-555555555555"
 PHOTO_A = "aaaaaaaa-0000-4000-8000-00000000000a"
 PHOTO_B = "bbbbbbbb-0000-4000-8000-00000000000b"
 PHOTO_C = "cccccccc-0000-4000-8000-00000000000c"
@@ -115,6 +119,7 @@ class FakeSupabase:
     def __init__(self):
         self.queries: list[Query] = []
         self.responders: dict[tuple[str, str], object] = {}
+        self.on("episode_confirmations", "insert", Result(data=[{"id": CONFIRMATION_ID}]))
         self.storage = MagicMock()
         self.storage.from_.return_value.create_signed_urls.return_value = []
 
@@ -504,6 +509,8 @@ def test_confirm_keeps_cart_as_is_and_creates_meal(sb):
     photos_link = sb.one("photos", "update")
     assert photos_link.payload == {"meal_id": MEAL_ID}
     assert photos_link.eq("episode_id") == EPISODE_ID
+    transition_index = sb.queries.index(sb.one("eating_episodes", "update"))
+    assert sb.queries.index(photos_link) > transition_index
 
     transition = sb.one("eating_episodes", "update")
     assert transition.payload == {"state": "confirmed", "meal_id": MEAL_ID}
@@ -649,6 +656,11 @@ def test_confirm_409_when_conditional_transition_matches_nothing(sb):
     meal_updates = [q for q in sb.of("meals", "update") if "deleted_at" in q.payload]
     assert len(meal_updates) == 1
     assert meal_updates[0].eq("id") == MEAL_ID
+    # Photos are linked only after a successful transition, so none point at
+    # the soft-deleted meal.
+    assert sb.of("photos", "update") == []
+    # The confirmation row is the claim for a real (won) race; it stays.
+    assert sb.of("episode_confirmations", "delete") == []
     refresh.assert_not_called()
 
 
@@ -663,6 +675,54 @@ def test_confirm_409_when_confirmation_already_exists(sb):
     assert response.status_code == 409
     assert response.json() == {"error": "Episode already confirmed"}
     assert sb.of("meals", "insert") == []
+
+
+def test_confirm_rolls_back_confirmation_and_meal_when_item_insert_fails(sb):
+    _wire_confirm(sb, _episode())
+
+    def boom(query):
+        raise RuntimeError("meal_items insert failed")
+
+    sb.on("meal_items", "insert", boom)
+    body = {"items": [{"index": 0, "keep": True}]}
+
+    with patch("app.routers.episodes.refresh_daily") as refresh:
+        response = error_client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+
+    assert response.status_code == 500
+    assert response.json() == {"error": "Internal server error"}
+
+    # Compensation: the claim row is removed by its id and the meal created
+    # in this call is soft-deleted, so the wearer can retry.
+    rollback = sb.one("episode_confirmations", "delete")
+    assert rollback.eq("id") == CONFIRMATION_ID
+    meal_updates = [q for q in sb.of("meals", "update") if "deleted_at" in q.payload]
+    assert len(meal_updates) == 1
+    assert meal_updates[0].eq("id") == MEAL_ID
+    # Nothing past the failure point ran.
+    assert sb.of("eating_episodes", "update") == []
+    assert sb.of("photos", "update") == []
+    refresh.assert_not_called()
+
+
+def test_confirm_rollback_failure_still_answers_500(sb):
+    _wire_confirm(sb, _episode())
+
+    def boom(query):
+        raise RuntimeError("meal_items insert failed")
+
+    def boom_delete(query):
+        raise RuntimeError("delete failed too")
+
+    sb.on("meal_items", "insert", boom)
+    sb.on("episode_confirmations", "delete", boom_delete)
+    body = {"items": [{"index": 0, "keep": True}]}
+
+    response = error_client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+
+    assert response.status_code == 500
+    assert response.json() == {"error": "Internal server error"}
+    assert sb.one("episode_confirmations", "delete").eq("id") == CONFIRMATION_ID
 
 
 # --- dismiss ----------------------------------------------------------------------
@@ -719,6 +779,25 @@ def test_dismiss_409_from_open_or_confirmed(sb):
         assert sb.of("episode_confirmations", "insert") == []
 
 
+def test_dismiss_rolls_back_confirmation_when_transition_raises(sb):
+    episode = _episode()
+    sb.on("eating_episodes", "select", _owned_episode_responder(episode))
+    sb.on("episode_analyses", "select", Result(data=[_analysis()]))
+
+    def boom(query):
+        raise RuntimeError("update failed")
+
+    sb.on("eating_episodes", "update", boom)
+
+    response = error_client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={"reason": "other"}, headers=_auth())
+
+    assert response.status_code == 500
+    assert response.json() == {"error": "Internal server error"}
+    assert sb.one("episode_confirmations", "insert").payload["dismiss_reason"] == "other"
+    assert sb.one("episode_confirmations", "delete").eq("id") == CONFIRMATION_ID
+    assert sb.of("meals", "update") == []
+
+
 def test_dismiss_422_on_unknown_reason(sb):
     response = client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={"reason": "bored"}, headers=_auth())
     assert response.status_code == 422
@@ -773,7 +852,7 @@ def test_close_stale_403_with_wrong_secret(sb):
         response = client.post("/api/v1/episodes/close-stale", headers={"X-Cron-Secret": "wrong"})
     assert response.status_code == 403
     assert response.json() == {"error": "Forbidden"}
-    assert sb.data_queries == []
+    assert sb.queries == []
     finalize.assert_not_called()
 
 
@@ -811,6 +890,8 @@ def test_close_stale_closes_idle_and_schedules_finalize_for_closed_and_retry(sb)
 
     assert response.status_code == 200, response.text
     assert response.json() == {"closed": [stale_id], "retry": [retry_id]}
+    # Machine-to-machine cron traffic is not audited.
+    assert sb.of("audit_log", "insert") == []
     close_update = sb.of("eating_episodes", "update")[0]
     assert close_update.payload["state"] == "closed"
     assert close_update.eq("id") == stale_id

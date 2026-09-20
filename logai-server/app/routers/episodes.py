@@ -431,15 +431,49 @@ def _meal_item_payload(final: dict, model_items: list[dict]) -> dict:
     return payload
 
 
-def _insert_confirmation(sb, row: dict) -> None:
-    """episode_confirmations is unique per episode, so a second confirm or
+def _insert_confirmation(sb, row: dict) -> str | None:
+    """Insert the confirmation row and return its id.
+
+    episode_confirmations is unique per episode, so a second confirm or
     dismiss racing the first surfaces here as a conflict, not a 500."""
     try:
-        sb.table(CONFIRMATIONS_TABLE).insert(row).execute()
+        res = sb.table(CONFIRMATIONS_TABLE).insert(row).execute()
     except APIError as e:
         if _is_unique_violation(e):
             raise AppException(409, "Episode already confirmed") from e
         raise
+    rows = res.data if res is not None else None
+    return str(rows[0]["id"]) if rows and rows[0].get("id") is not None else None
+
+
+def _soft_delete_meal(sb, meal_id: str) -> None:
+    sb.table(MEALS_TABLE).update({"deleted_at": _now().isoformat()}).eq("id", meal_id).execute()
+
+
+def _roll_back_confirmation(sb, episode_id: str, confirmation_id: str | None, meal_id: str | None, exc: Exception) -> None:
+    """Compensate for a failure after the confirmation row was inserted.
+
+    The row is the concurrency claim, so leaving it behind would make every
+    retry hit the unique constraint (409) while the episode stays analyzed.
+    Remove it (and soft-delete a meal created in this call) so the wearer
+    can simply retry. Only the exception type and the episode id are
+    logged; a failed compensating write is logged too and never masks the
+    original error."""
+    logger.warning("Episode %s: %s after confirmation insert; rolling back", episode_id, type(exc).__name__)
+    if meal_id is not None:
+        try:
+            _soft_delete_meal(sb, meal_id)
+        except Exception as cleanup:  # noqa: BLE001
+            logger.error("Episode %s: meal rollback failed: %s", episode_id, type(cleanup).__name__)
+    try:
+        query = sb.table(CONFIRMATIONS_TABLE).delete()
+        if confirmation_id is not None:
+            query = query.eq("id", confirmation_id)
+        else:
+            query = query.eq("episode_id", episode_id)
+        query.execute()
+    except Exception as cleanup:  # noqa: BLE001
+        logger.error("Episode %s: confirmation rollback failed: %s", episode_id, type(cleanup).__name__)
 
 
 @router.post("/{episode_id}/confirm")
@@ -464,7 +498,7 @@ def confirm_episode(
 
     final_items, removed, adjusted = _build_final_items(body, model_items)
 
-    _insert_confirmation(sb, {
+    confirmation_id = _insert_confirmation(sb, {
         "episode_id": eid,
         "user_id": user["id"],
         "analysis_id": str(primary_id),
@@ -473,33 +507,45 @@ def confirm_episode(
         "adjusted": adjusted,
     })
 
+    # Everything after the claim is compensated on failure (see
+    # _roll_back_confirmation) so a transient DB error never bricks the
+    # episode in `analyzed` with a confirmation row already present.
     meal_id: str | None = None
-    if final_items:
-        opened_at = episode.get("opened_at")
-        meal = sb.table(MEALS_TABLE).insert({
-            "user_id": user["id"],
-            "state": MealState.CLOSED,
-            "source": episode.get("source") or MealSource.NECKLACE,
-            "started_at": opened_at,
-            "closed_at": episode.get("closed_at") or episode.get("last_food_at") or opened_at,
-        }).execute()
-        meal_id = str(meal.data[0]["id"])
-        for final in final_items:
-            _insert_meal_item(meal_id, _meal_item_payload(final, model_items))
-        _recalculate_meal_totals(meal_id)
-        sb.table(PHOTOS_TABLE).update({"meal_id": meal_id}).eq("episode_id", eid).execute()
+    try:
+        if final_items:
+            opened_at = episode.get("opened_at")
+            meal = sb.table(MEALS_TABLE).insert({
+                "user_id": user["id"],
+                "state": MealState.CLOSED,
+                "source": episode.get("source") or MealSource.NECKLACE,
+                "started_at": opened_at,
+                "closed_at": episode.get("closed_at") or episode.get("last_food_at") or opened_at,
+            }).execute()
+            meal_id = str(meal.data[0]["id"])
+            for final in final_items:
+                _insert_meal_item(meal_id, _meal_item_payload(final, model_items))
+            _recalculate_meal_totals(meal_id)
 
-    res = (
-        sb.table(EPISODES_TABLE)
-        .update({"state": EpisodeState.CONFIRMED, "meal_id": meal_id})
-        .eq("id", eid)
-        .eq("state", EpisodeState.ANALYZED)
-        .execute()
-    )
-    if not (res.data if res is not None else None):
+        res = (
+            sb.table(EPISODES_TABLE)
+            .update({"state": EpisodeState.CONFIRMED, "meal_id": meal_id})
+            .eq("id", eid)
+            .eq("state", EpisodeState.ANALYZED)
+            .execute()
+        )
+        transitioned = bool(res.data) if res is not None else False
+        if transitioned and meal_id is not None:
+            # Link photos only once the episode is really confirmed, so a
+            # lost race never leaves photos pointing at a soft-deleted meal.
+            sb.table(PHOTOS_TABLE).update({"meal_id": meal_id}).eq("episode_id", eid).execute()
+    except Exception as e:  # noqa: BLE001 - compensate, then let the 500 handler answer
+        _roll_back_confirmation(sb, eid, confirmation_id, meal_id, e)
+        raise
+
+    if not transitioned:
         if meal_id is not None:
             # Don't leave a phantom meal in /meals/today for a lost race.
-            sb.table(MEALS_TABLE).update({"deleted_at": _now().isoformat()}).eq("id", meal_id).execute()
+            _soft_delete_meal(sb, meal_id)
         raise AppException(409, "Episode is not in a confirmable state")
 
     try:
@@ -529,7 +575,7 @@ def dismiss_episode(
     analysis = _load_analyses_by_id(sb, [str(primary_id)]).get(str(primary_id)) if primary_id else None
     model_items = _parsed_items(analysis)
 
-    _insert_confirmation(sb, {
+    confirmation_id = _insert_confirmation(sb, {
         "episode_id": eid,
         "user_id": user["id"],
         "analysis_id": str(primary_id) if primary_id else None,
@@ -542,13 +588,17 @@ def dismiss_episode(
     # A `closed` episode may become `analyzed` while the wearer is dismissing
     # it; either way the dismissal wins, and finalize's own conditional
     # updates then no-op.
-    res = (
-        sb.table(EPISODES_TABLE)
-        .update({"state": EpisodeState.DISMISSED})
-        .eq("id", eid)
-        .in_("state", [str(s) for s in DISMISSABLE_STATES])
-        .execute()
-    )
+    try:
+        res = (
+            sb.table(EPISODES_TABLE)
+            .update({"state": EpisodeState.DISMISSED})
+            .eq("id", eid)
+            .in_("state", [str(s) for s in DISMISSABLE_STATES])
+            .execute()
+        )
+    except Exception as e:  # noqa: BLE001 - compensate, then let the 500 handler answer
+        _roll_back_confirmation(sb, eid, confirmation_id, None, e)
+        raise
     if not (res.data if res is not None else None):
         raise AppException(409, "Episode is not in a dismissable state")
     return {"status": "dismissed"}
