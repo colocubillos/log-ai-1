@@ -27,6 +27,7 @@ from app.models.enums import EpisodeState, MealSource, MealState
 from app.models.schemas import (
     EpisodeAnalysisSummary,
     EpisodeCartItem,
+    EpisodeConfirmationView,
     EpisodeConfirmRequest,
     EpisodeDetail,
     EpisodeDismissRequest,
@@ -100,6 +101,33 @@ def _load_owned_episode(sb, episode_id: str, user_id: str) -> dict:
     if not rows:
         raise AppException(404, "Episode not found")
     return rows[0]
+
+
+def _load_confirmation(sb, episode_id: str) -> dict | None:
+    """The wearer's confirmation/dismissal row, if one exists. Ownership is
+    already established by _load_owned_episode, so this is scoped only by
+    episode_id (unique per episode)."""
+    res = (
+        sb.table(CONFIRMATIONS_TABLE)
+        .select("final_items, removed_item_indexes, adjusted, dismiss_reason, confirmed_at")
+        .eq("episode_id", episode_id)
+        .limit(1)
+        .execute()
+    )
+    rows = res.data if res is not None else None
+    return rows[0] if rows else None
+
+
+def _confirmation_view(row: dict | None) -> EpisodeConfirmationView | None:
+    if row is None:
+        return None
+    return EpisodeConfirmationView(
+        final_items=list(row.get("final_items") or []),
+        removed_item_indexes=list(row.get("removed_item_indexes") or []),
+        adjusted=bool(row.get("adjusted", False)),
+        dismiss_reason=_opt_str(row.get("dismiss_reason")),
+        confirmed_at=str(row.get("confirmed_at") or ""),
+    )
 
 
 def _load_analyses(sb, episode_id: str) -> list[dict]:
@@ -316,6 +344,7 @@ def get_episode_detail(episode_id: uuid.UUID, user: dict = Depends(get_current_u
     analyses = _load_analyses(sb, eid)
     primary = _primary_of(episode, analyses)
     items = _parsed_items(primary)
+    confirmation = _load_confirmation(sb, eid)
 
     summary = _summary(episode, len(items), frames[0].url if frames else None)
     return EpisodeDetail(
@@ -328,6 +357,7 @@ def get_episode_detail(episode_id: uuid.UUID, user: dict = Depends(get_current_u
         model=_opt_str(primary.get("model")) if primary else None,
         prompt_version=_opt_str(primary.get("prompt_version")) if primary else None,
         analyses=[_analysis_summary(row) for row in analyses],
+        confirmation=_confirmation_view(confirmation),
     )
 
 

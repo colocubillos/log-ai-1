@@ -427,6 +427,51 @@ def test_detail_returns_cart_from_primary_and_signed_frames_in_sampled_order(sb)
     assert analyses[1]["wearer_eating"] is None
 
 
+def test_detail_confirmation_is_null_when_not_yet_confirmed(sb):
+    episode = _episode()
+    sb.on("eating_episodes", "select", _owned_episode_responder(episode))
+    sb.on("photos", "select", _photos_by_id)
+    sb.on("episode_analyses", "select", Result(data=[_analysis()]))
+
+    response = client.get(f"/api/v1/episodes/{EPISODE_ID}", headers=_auth())
+
+    assert response.status_code == 200, response.text
+    assert response.json()["confirmation"] is None
+
+
+def test_detail_confirmation_is_populated_once_confirmed(sb):
+    episode = _episode(state="confirmed", meal_id=MEAL_ID)
+    sb.on("eating_episodes", "select", _owned_episode_responder(episode))
+    sb.on("photos", "select", _photos_by_id)
+    sb.on("episode_analyses", "select", Result(data=[_analysis()]))
+    confirmation_row = {
+        "final_items": [{
+            "source": "model", "index": 0, "dish_name": "Chicken burrito", "brand": None,
+            "consumed_fraction": 0.75, "model_consumed_fraction": 0.75,
+            "nutrition_consumed": derive_consumed(FULL_A, 0.75), "detection_method": "visual_estimate",
+        }],
+        "removed_item_indexes": [1],
+        "adjusted": True,
+        "dismiss_reason": None,
+        "confirmed_at": "2026-09-19T12:30:00+00:00",
+    }
+    sb.on("episode_confirmations", "select", Result(data=[confirmation_row]))
+
+    response = client.get(f"/api/v1/episodes/{EPISODE_ID}", headers=_auth())
+
+    assert response.status_code == 200, response.text
+    confirmation = response.json()["confirmation"]
+    assert confirmation is not None
+    assert confirmation["removed_item_indexes"] == [1]
+    assert confirmation["adjusted"] is True
+    assert confirmation["dismiss_reason"] is None
+    assert confirmation["confirmed_at"] == "2026-09-19T12:30:00+00:00"
+    assert confirmation["final_items"][0]["dish_name"] == "Chicken burrito"
+
+    query = sb.one("episode_confirmations", "select")
+    assert query.eq("episode_id") == EPISODE_ID
+
+
 def test_detail_without_signing_still_returns_cart(sb):
     episode = _episode()
     sb.on("eating_episodes", "select", _owned_episode_responder(episode))

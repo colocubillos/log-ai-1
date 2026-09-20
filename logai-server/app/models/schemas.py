@@ -179,6 +179,16 @@ class EpisodeSummary(BaseModel):
     meal_id: Optional[str] = None
 
 
+class EpisodeConfirmationView(BaseModel):
+    """What the wearer actually decided, for read-only display once an
+    episode has left `analyzed`. Mirrors the episode_confirmations row."""
+    final_items: list[dict] = []
+    removed_item_indexes: list[int] = []
+    adjusted: bool = False
+    dismiss_reason: Optional[str] = None
+    confirmed_at: str
+
+
 class EpisodeDetail(EpisodeSummary):
     frames: list[EpisodeFrame] = []
     cart: list[EpisodeCartItem] = []
@@ -188,6 +198,7 @@ class EpisodeDetail(EpisodeSummary):
     model: Optional[str] = None
     prompt_version: Optional[str] = None
     analyses: list[EpisodeAnalysisSummary] = []
+    confirmation: Optional[EpisodeConfirmationView] = None
 
 
 class EpisodeListResponse(BaseModel):
