@@ -10,7 +10,13 @@ from postgrest.exceptions import APIError
 
 from app.core.config import settings
 from app.services import episodes
-from app.services.episode_analysis import PROMPT_VERSION, EpisodeAnalysis, ProviderUnavailable
+from app.services.episode_analysis import (
+    TIMEOUT_GRACE_SECONDS,
+    PROMPT_VERSION,
+    EpisodeAnalysis,
+    ProviderUnavailable,
+    ResponseTruncated,
+)
 from app.services.episodes import (
     FrameOutcome,
     attach_frame,
@@ -19,6 +25,7 @@ from app.services.episodes import (
     finalize_episode,
     handle_frame,
     is_idle,
+    is_over_cap,
     load_frames,
     open_episode,
     sample_indexes,
@@ -29,6 +36,8 @@ USER = "user-1"
 PHOTO = "photo-9"
 NOW = datetime(2026, 9, 19, 12, 0, 0, tzinfo=timezone.utc)
 IDLE = timedelta(minutes=settings.episode_idle_minutes)
+CAP = timedelta(minutes=settings.episode_max_minutes)
+IN_FLIGHT = timedelta(seconds=settings.analysis_timeout_seconds + TIMEOUT_GRACE_SECONDS + episodes.IN_FLIGHT_SLACK_SECONDS)
 
 
 def _result(data):
@@ -209,7 +218,70 @@ def test_is_idle_honors_override_and_z_suffix_timestamps():
     assert is_idle(ep, NOW, idle_minutes=4) is False
 
 
+# --- is_over_cap ----------------------------------------------------------------
+
+def test_is_over_cap_exactly_at_cap_is_over():
+    ep = _episode(opened_at=(NOW - CAP).isoformat(), last_food_at=NOW.isoformat())
+    assert is_over_cap(ep, NOW) is True
+
+
+def test_is_over_cap_one_second_short_is_not_over_even_with_fresh_food():
+    ep = _episode(opened_at=(NOW - CAP + timedelta(seconds=1)).isoformat(), last_food_at=NOW.isoformat())
+    assert is_over_cap(ep, NOW) is False
+    assert is_over_cap(ep, NOW, max_minutes=1) is True
+
+
+def test_max_minutes_default_is_seventy_five():
+    assert settings.episode_max_minutes == 75
+
+
 # --- handle_frame ---------------------------------------------------------------
+
+def test_handle_frame_food_frame_over_cap_closes_old_and_opens_new(sb):
+    # Food never left the frame (last_food_at is fresh) but the episode has
+    # been open for the whole cap: close it and start over with this frame.
+    old = _episode(id="ep-old", opened_at=(NOW - CAP).isoformat(), last_food_at=(NOW - timedelta(seconds=30)).isoformat())
+    _open_episode_query(sb).return_value = _result([old])
+    _conditional_update(sb).return_value = _result([_episode(id="ep-old", state="closed")])
+    _photos_by_episode(sb).return_value = _result([{"id": f"p{i}"} for i in range(40)])
+    sb.episodes.insert.return_value.execute.return_value = _result([_episode(id="ep-new", frame_count=1)])
+
+    outcome = handle_frame(USER, PHOTO, NOW, food_positive=True)
+
+    assert outcome == FrameOutcome("opened", "ep-new", "ep-old")
+    payloads = _episode_update_payloads(sb)
+    assert payloads[0] == {"state": "closed", "closed_at": NOW.isoformat()}
+    assert payloads[1] == {"frame_count": 40}
+    assert not any("last_food_at" in p for p in payloads)  # never attached to the old one
+    inserted = sb.episodes.insert.call_args.args[0]
+    assert inserted["state"] == "open" and inserted["opened_at"] == NOW.isoformat()
+    assert _photo_update_payloads(sb) == [{"episode_id": "ep-new"}]
+
+
+def test_handle_frame_non_food_frame_over_cap_closes_old_and_opens_nothing(sb):
+    old = _episode(id="ep-old", opened_at=(NOW - CAP - timedelta(minutes=5)).isoformat(), last_food_at=NOW.isoformat())
+    _open_episode_query(sb).return_value = _result([old])
+    _conditional_update(sb).return_value = _result([_episode(id="ep-old", state="closed")])
+    _photos_by_episode(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+
+    outcome = handle_frame(USER, PHOTO, NOW, food_positive=False)
+
+    assert outcome == FrameOutcome("ignored", None, "ep-old")
+    sb.episodes.insert.assert_not_called()
+    sb.photos.update.assert_not_called()
+    assert _episode_update_payloads(sb)[0] == {"state": "closed", "closed_at": NOW.isoformat()}
+
+
+def test_handle_frame_under_cap_with_fresh_food_attaches(sb):
+    ep = _episode(opened_at=(NOW - CAP + timedelta(minutes=1)).isoformat(), last_food_at=(NOW - timedelta(seconds=30)).isoformat(), frame_count=30)
+    _open_episode_query(sb).return_value = _result([ep])
+    _conditional_update(sb).return_value = _result([_episode(frame_count=31)])
+
+    outcome = handle_frame(USER, PHOTO, NOW, food_positive=True)
+
+    assert outcome == FrameOutcome("attached", "ep-1", None)
+    sb.episodes.insert.assert_not_called()
+
 
 def test_handle_frame_opens_episode_when_none_open_and_food(sb):
     _open_episode_query(sb).return_value = _result([])
@@ -429,10 +501,10 @@ def test_finalize_episode_noop_when_missing(sb):
 
 
 def test_finalize_episode_claims_by_conditional_attempts_bump_before_any_work(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=2)])
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed", sampled_photo_ids=["p1", "p2", "p3"]))
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=2)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], _episode(state="closed", sampled_photo_ids=["p1", "p2", "p3", "p4"]))
 
     finalize_episode("ep-1", run_analysis=_runner(ALL_FAILED))
 
@@ -440,17 +512,17 @@ def test_finalize_episode_claims_by_conditional_attempts_bump_before_any_work(sb
     assert payloads[0] == {"analysis_attempts": 2}
     claim_chain = sb.episodes.update.return_value.eq.return_value.eq.return_value
     assert claim_chain.eq.call_args.args == ("analysis_attempts", 1)
-    assert payloads[1] == {"sampled_photo_ids": ["p1", "p2", "p3"]}
+    assert payloads[1] == {"sampled_photo_ids": ["p1", "p2", "p3", "p4"]}
 
 
 def test_finalize_episode_second_worker_loses_claim_and_does_no_sampling_write(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=0)])
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=0)])
     _claim_update(sb).side_effect = [
-        _result([_episode(state="closed", frame_count=3, analysis_attempts=1)]),
+        _result([_episode(state="closed", frame_count=4, analysis_attempts=1)]),
         _result([]),  # second caller: another worker already bumped attempts
     ]
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed", sampled_photo_ids=["p1", "p2", "p3"]))
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], _episode(state="closed", sampled_photo_ids=["p1", "p2", "p3", "p4"]))
     runner = _runner(ALL_FAILED)
 
     first = finalize_episode("ep-1", run_analysis=runner)
@@ -464,16 +536,19 @@ def test_finalize_episode_second_worker_loses_claim_and_does_no_sampling_write(s
     assert _photos_ordered(sb).call_count == 1  # sampling read once, by the winner only
 
 
+def test_min_frames_default_is_four():
+    # A 2-frame "episode" is almost always a glance at food, not a meal; the
+    # fixtures below use 4 frames because that is the smallest analyzable one.
+    assert settings.episode_min_frames == 4
+
+
 def test_finalize_episode_dismisses_below_min_frames_without_touching_photos(sb):
-    _episode_by_id_query(sb).return_value = _result(
-        [_episode(state="closed", frame_count=settings.episode_min_frames - 1)]
-    )
-    _claim_update(sb).return_value = _result(
-        [_episode(state="closed", frame_count=settings.episode_min_frames - 1, analysis_attempts=1)]
-    )
+    assert settings.episode_min_frames - 1 == 3
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
     _conditional_update(sb).return_value = _result([_episode(state="dismissed")])
 
-    result = finalize_episode("ep-1")
+    result = finalize_episode("ep-1", run_analysis=MagicMock())
 
     assert result["state"] == "dismissed"
     assert _episode_update_payloads(sb) == [{"analysis_attempts": 1}, {"state": "dismissed"}]
@@ -485,15 +560,16 @@ def test_finalize_episode_dismisses_below_min_frames_without_touching_photos(sb)
 
 
 def test_finalize_episode_persists_sampled_ids_then_loads_frames_and_runs_providers(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
     _photos_ordered(sb).return_value = _result([
         {"id": "p1", "sharpness": 100.0},
         {"id": "p2", "sharpness": 90.0},
         {"id": "p3", "sharpness": 80.0},
+        {"id": "p4", "sharpness": 70.0},
     ])
-    sampled = _episode(state="closed", frame_count=3, sampled_photo_ids=["p1", "p2", "p3"])
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], sampled, _episode(state="analyzed"))
+    sampled = _episode(state="closed", frame_count=4, sampled_photo_ids=["p1", "p2", "p3", "p4"])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], sampled, _episode(state="analyzed"))
     runner = _runner({"openai": _analysis("openai"), "gemini": _analysis("gemini")})
 
     result = finalize_episode("ep-1", run_analysis=runner)
@@ -501,26 +577,26 @@ def test_finalize_episode_persists_sampled_ids_then_loads_frames_and_runs_provid
     assert result["state"] == "analyzed"
     payloads = _episode_update_payloads(sb)
     assert payloads[0] == {"analysis_attempts": 1}
-    assert payloads[1] == {"sampled_photo_ids": ["p1", "p2", "p3"]}
+    assert payloads[1] == {"sampled_photo_ids": ["p1", "p2", "p3", "p4"]}
     # Only the sampled photos are fetched and downloaded, in order.
-    sb.photos.select.return_value.in_.assert_called_once_with("id", ["p1", "p2", "p3"])
+    sb.photos.select.return_value.in_.assert_called_once_with("id", ["p1", "p2", "p3", "p4"])
     sb.client.storage.from_.assert_called_with("meal-photos")
     assert [c.args[0] for c in sb.storage.download.call_args_list] == [
-        f"{USER}/p1.webp", f"{USER}/p2.webp", f"{USER}/p3.webp"
+        f"{USER}/p1.webp", f"{USER}/p2.webp", f"{USER}/p3.webp", f"{USER}/p4.webp"
     ]
     frames, providers, total_frames = runner.call_args.args
     assert providers == ["openai", "gemini"]
-    assert total_frames == 3
+    assert total_frames == 4
     assert [b for _, b in frames] == [f"bytes:{USER}/p1.webp".encode(), f"bytes:{USER}/p2.webp".encode(),
-                                      f"bytes:{USER}/p3.webp".encode()]
-    assert [t for t, _ in frames] == [NOW, NOW + timedelta(seconds=1), NOW + timedelta(seconds=2)]
+                                      f"bytes:{USER}/p3.webp".encode(), f"bytes:{USER}/p4.webp".encode()]
+    assert [t for t, _ in frames] == [NOW + timedelta(seconds=i) for i in range(4)]
 
 
 def test_finalize_episode_stores_one_analysis_row_per_provider_including_error_rows(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"), _episode(state="analyzed"))
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], _episode(state="closed"), _episode(state="analyzed"))
     ok = _analysis("openai", items=[{
         "dish_name": "Burrito", "nutrition_full_portion": {"calories": 400},
         "nutrition_consumed": {"calories": 200}, "consumed_fraction": 0.5,
@@ -555,11 +631,47 @@ def test_finalize_episode_stores_one_analysis_row_per_provider_including_error_r
     assert "parsed" not in failure
 
 
+def test_finalize_episode_error_row_keeps_raw_text_and_usage_from_parse_error(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], _episode(state="closed"), _episode(state="analyzed"))
+    truncated = ResponseTruncated(
+        "Gemini hit max_output_tokens",
+        raw_text='{"wearer_eating": true, "items": [{"dish_na',
+        usage={"prompt_tokens": 2000, "completion_tokens": 4096, "thoughts_tokens": 4000, "total_tokens": 6096},
+    )
+    runner = _runner({"openai": _analysis("openai"), "gemini": truncated})
+
+    finalize_episode("ep-1", run_analysis=runner)
+
+    _, gemini_row = _analysis_inserts(sb)
+    assert gemini_row["error"] == "ResponseTruncated"
+    assert gemini_row["raw_response"] == {
+        "text": '{"wearer_eating": true, "items": [{"dish_na',
+        "usage": {"prompt_tokens": 2000, "completion_tokens": 4096, "thoughts_tokens": 4000, "total_tokens": 6096},
+    }
+    assert "parsed" not in gemini_row
+
+
+def test_finalize_episode_error_row_without_raw_text_stays_empty(sb):
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], _episode(state="closed"), _episode(state="analyzed"))
+    runner = _runner({"openai": _analysis("openai"), "gemini": TimeoutError("slow")})
+
+    finalize_episode("ep-1", run_analysis=runner)
+
+    _, gemini_row = _analysis_inserts(sb)
+    assert gemini_row["raw_response"] == {"text": "", "usage": {}}
+
+
 def test_finalize_episode_primary_is_first_configured_provider(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"), _episode(state="analyzed"))
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], _episode(state="closed"), _episode(state="analyzed"))
     runner = _runner({
         "openai": _analysis("openai", wearer_eating=True, wearer_confidence=0.85),
         "gemini": _analysis("gemini", wearer_eating=False, wearer_confidence=0.2),
@@ -580,10 +692,10 @@ def test_finalize_episode_primary_is_first_configured_provider(sb):
 
 
 def test_finalize_episode_falls_back_to_second_provider_when_primary_fails(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"), _episode(state="analyzed"))
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], _episode(state="closed"), _episode(state="analyzed"))
     runner = _runner({
         "openai": TimeoutError("slow"),
         "gemini": _analysis("gemini", wearer_eating=False, wearer_confidence=0.3),
@@ -604,11 +716,11 @@ def test_finalize_episode_falls_back_to_second_provider_when_primary_fails(sb):
 
 
 def test_finalize_episode_stays_closed_when_every_provider_fails(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    sampled = _episode(state="closed", frame_count=3, sampled_photo_ids=["p1", "p2", "p3"], analysis_attempts=1)
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], sampled)
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    sampled = _episode(state="closed", frame_count=4, sampled_photo_ids=["p1", "p2", "p3", "p4"], analysis_attempts=1)
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], sampled)
 
     result = finalize_episode("ep-1", run_analysis=_runner(ALL_FAILED))
 
@@ -620,16 +732,16 @@ def test_finalize_episode_stays_closed_when_every_provider_fails(sb):
     ]
     # ... but nothing moves the episode to analyzed.
     payloads = _episode_update_payloads(sb)
-    assert payloads == [{"analysis_attempts": 1}, {"sampled_photo_ids": ["p1", "p2", "p3"]}]
+    assert payloads == [{"analysis_attempts": 1}, {"sampled_photo_ids": ["p1", "p2", "p3", "p4"]}]
     assert not any(p.get("state") == "analyzed" for p in payloads)
 
 
 def test_finalize_episode_stays_closed_when_primary_row_insert_returns_no_id(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    sampled = _episode(state="closed", frame_count=3, sampled_photo_ids=["p1", "p2", "p3"])
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], sampled)
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    sampled = _episode(state="closed", frame_count=4, sampled_photo_ids=["p1", "p2", "p3", "p4"])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], sampled)
     # Insert "succeeds" but returns no representation for the primary row.
     sb.analyses.insert.return_value.execute.side_effect = [_result([]), _result([{"id": "an-gemini"}])]
     runner = _runner({"openai": _analysis("openai"), "gemini": _analysis("gemini")})
@@ -639,15 +751,15 @@ def test_finalize_episode_stays_closed_when_primary_row_insert_returns_no_id(sb)
     assert result["state"] == "closed"
     assert len(_analysis_inserts(sb)) == 2
     payloads = _episode_update_payloads(sb)
-    assert payloads == [{"analysis_attempts": 1}, {"sampled_photo_ids": ["p1", "p2", "p3"]}]
+    assert payloads == [{"analysis_attempts": 1}, {"sampled_photo_ids": ["p1", "p2", "p3", "p4"]}]
     assert not any("primary_analysis_id" in p for p in payloads)  # never analyzed without a primary id
 
 
 def test_finalize_episode_skips_unknown_configured_provider(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"), _episode(state="analyzed"))
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], _episode(state="closed"), _episode(state="analyzed"))
     runner = _runner({"openai": _analysis("openai")})
 
     with patch.object(settings, "analysis_providers", "anthropic, openai"):
@@ -660,19 +772,19 @@ def test_finalize_episode_skips_unknown_configured_provider(sb):
 
 
 def test_finalize_episode_returns_none_when_analyzed_update_lost_race(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
-    _arm_analysis_stage(sb, ["p1", "p2", "p3"], _episode(state="closed"))
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
+    _arm_analysis_stage(sb, ["p1", "p2", "p3", "p4"], _episode(state="closed"))
     _conditional_update(sb).side_effect = [_result([_episode(state="closed")]), _result([])]
 
     assert finalize_episode("ep-1", run_analysis=_runner({"openai": _analysis("openai")})) is None
 
 
 def test_finalize_episode_returns_none_when_sampled_update_lost_race(sb):
-    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=3)])
-    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=3, analysis_attempts=1)])
-    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}])
+    _episode_by_id_query(sb).return_value = _result([_episode(state="closed", frame_count=4)])
+    _claim_update(sb).return_value = _result([_episode(state="closed", frame_count=4, analysis_attempts=1)])
+    _photos_ordered(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}, {"id": "p3"}, {"id": "p4"}])
     _conditional_update(sb).return_value = _result([])
     hook = MagicMock()
 
@@ -765,35 +877,117 @@ def test_select_sampled_photos_returns_all_when_few_frames(sb):
 
 # --- close_stale_episodes --------------------------------------------------------
 
+def _open_queries(sb):
+    # idle: select().eq(state).lte(last_food_at).execute()
+    # cap:  select().eq(state).lte(opened_at).execute()   (same chain shape)
+    return sb.episodes.select.return_value.eq.return_value.lte.return_value.execute
+
+
+def _pending_query(sb):
+    # select().eq(state).lt(analysis_attempts).execute()
+    return sb.episodes.select.return_value.eq.return_value.lt.return_value.execute
+
+
+def _pending_row(episode_id: str, attempts: int, touched: timedelta | None) -> dict:
+    row = {"id": episode_id, "analysis_attempts": attempts}
+    if touched is not None:
+        row["updated_at"] = (NOW - touched).isoformat()
+    return row
+
+
 def test_close_stale_episodes_closes_idle_and_lists_retries_under_three_attempts(sb):
-    stale_query = sb.episodes.select.return_value.eq.return_value.lte.return_value.execute
-    stale_query.return_value = _result([{"id": "ep-a", "last_food_at": (NOW - IDLE).isoformat()}])
+    _open_queries(sb).side_effect = [
+        _result([{"id": "ep-a", "last_food_at": (NOW - IDLE).isoformat()}]),   # idle
+        _result([]),                                                            # over cap
+    ]
     _conditional_update(sb).return_value = _result([_episode(id="ep-a", state="closed")])
     _photos_by_episode(sb).return_value = _result([{"id": "p1"}, {"id": "p2"}])
-    pending_query = sb.episodes.select.return_value.eq.return_value.lt.return_value.execute
-    pending_query.return_value = _result([
-        {"id": "ep-b", "analysis_attempts": 0},
-        {"id": "ep-c", "analysis_attempts": 2},
-        {"id": "ep-d", "analysis_attempts": 3},   # exhausted: skipped
-        {"id": "ep-e", "analysis_attempts": 7},   # exhausted: skipped
-        {"id": "ep-a", "analysis_attempts": 0},   # just closed above: not duplicated
+    old = IN_FLIGHT + timedelta(minutes=1)
+    _pending_query(sb).return_value = _result([
+        _pending_row("ep-b", 0, old),
+        _pending_row("ep-c", 2, None),          # no updated_at: eligible
+        _pending_row("ep-d", 3, old),           # exhausted: skipped
+        _pending_row("ep-e", 7, old),           # exhausted: skipped
+        _pending_row("ep-a", 0, timedelta(0)),  # just closed above: not duplicated
     ])
 
     result = close_stale_episodes(NOW)
 
     assert result == {"closed": ["ep-a"], "retry": ["ep-b", "ep-c"]}
     assert _episode_update_payloads(sb)[0] == {"state": "closed", "closed_at": NOW.isoformat()}
-    cutoff_call = sb.episodes.select.return_value.eq.return_value.lte.call_args
-    assert cutoff_call.args == ("last_food_at", (NOW - IDLE).isoformat())
+    lte_calls = [c.args for c in sb.episodes.select.return_value.eq.return_value.lte.call_args_list]
+    assert lte_calls == [
+        ("last_food_at", (NOW - IDLE).isoformat()),
+        ("opened_at", (NOW - CAP).isoformat()),
+    ]
     lt_call = sb.episodes.select.return_value.eq.return_value.lt.call_args
     assert lt_call.args == ("analysis_attempts", episodes.MAX_ANALYSIS_ATTEMPTS)
+    assert "updated_at" in sb.episodes.select.call_args_list[-1].args[0]
+
+
+def test_close_stale_episodes_closes_over_cap_open_episode_with_fresh_food(sb):
+    _open_queries(sb).side_effect = [
+        _result([]),                                                                  # nothing idle
+        _result([{"id": "ep-long", "opened_at": (NOW - CAP - timedelta(minutes=3)).isoformat()}]),
+    ]
+    _conditional_update(sb).return_value = _result([_episode(id="ep-long", state="closed")])
+    _photos_by_episode(sb).return_value = _result([{"id": f"p{i}"} for i in range(50)])
+    _pending_query(sb).return_value = _result([])
+
+    result = close_stale_episodes(NOW)
+
+    assert result == {"closed": ["ep-long"], "retry": []}
+    assert _episode_update_payloads(sb) == [
+        {"state": "closed", "closed_at": NOW.isoformat()},
+        {"frame_count": 50},
+    ]
+
+
+def test_close_stale_episodes_closes_episode_that_is_both_idle_and_over_cap_once(sb):
+    _open_queries(sb).side_effect = [
+        _result([{"id": "ep-a"}]),
+        _result([{"id": "ep-a"}, {"id": "ep-b"}]),
+    ]
+    _conditional_update(sb).return_value = _result([_episode(state="closed")])
+    _photos_by_episode(sb).return_value = _result([{"id": "p1"}])
+    _pending_query(sb).return_value = _result([])
+
+    result = close_stale_episodes(NOW)
+
+    assert result["closed"] == ["ep-a", "ep-b"]
+    assert sum(1 for p in _episode_update_payloads(sb) if p.get("state") == "closed") == 2
+
+
+def test_close_stale_episodes_excludes_closed_rows_touched_within_in_flight_window(sb):
+    _open_queries(sb).return_value = _result([])
+    _pending_query(sb).return_value = _result([
+        _pending_row("ep-now", 1, timedelta(0)),                       # claimed this second
+        _pending_row("ep-mid", 1, IN_FLIGHT - timedelta(seconds=1)),   # still inside the window
+        _pending_row("ep-edge", 1, IN_FLIGHT),                         # exactly at the window: eligible
+        _pending_row("ep-old", 1, IN_FLIGHT + timedelta(hours=1)),     # long abandoned
+        _pending_row("ep-none", 0, None),                              # no updated_at: eligible
+    ])
+
+    result = close_stale_episodes(NOW)
+
+    assert result == {"closed": [], "retry": ["ep-edge", "ep-old", "ep-none"]}
+
+
+def test_close_stale_episodes_in_flight_window_tracks_analysis_timeout(sb):
+    _open_queries(sb).return_value = _result([])
+    with patch.object(settings, "analysis_timeout_seconds", 10):
+        window = timedelta(seconds=10 + TIMEOUT_GRACE_SECONDS + episodes.IN_FLIGHT_SLACK_SECONDS)
+        _pending_query(sb).return_value = _result([
+            _pending_row("ep-in", 0, window - timedelta(seconds=1)),
+            _pending_row("ep-out", 0, window),
+        ])
+        result = close_stale_episodes(NOW)
+    assert result["retry"] == ["ep-out"]
 
 
 def test_close_stale_episodes_skips_episode_another_worker_closed(sb):
-    stale_query = sb.episodes.select.return_value.eq.return_value.lte.return_value.execute
-    stale_query.return_value = _result([{"id": "ep-a"}])
+    _open_queries(sb).return_value = _result([{"id": "ep-a"}])
     _conditional_update(sb).return_value = _result([])
-    pending_query = sb.episodes.select.return_value.eq.return_value.lt.return_value.execute
-    pending_query.return_value = _result([])
+    _pending_query(sb).return_value = _result([])
 
     assert close_stale_episodes(NOW) == {"closed": [], "retry": []}

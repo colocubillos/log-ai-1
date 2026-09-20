@@ -52,12 +52,27 @@ FOOD_PROMPT = (
 )
 
 
+# The necklace food gate: a frame counts as food only when the wearer is
+# plausibly eating or about to. An unattended mug or bottle on a desk used to
+# pass the old "any food or drink visible?" wording and keep episodes open
+# (and frames retained) all day.
+FOOD_GATE_PROMPT = (
+    "Is there food or a drink that the person is eating, drinking, or about to eat right in "
+    "front of them (on a plate, in a wrapper, in their hand, or being lifted to their mouth)? "
+    "Ignore an unattended cup, mug, bottle, or packaged item just sitting on a desk or shelf. "
+    "Reply only: YES or NO"
+)
+
+
 def _get_client() -> OpenAI:
-    return OpenAI(api_key=settings.openai_api_key)
+    # SDK default is 600 s; a hung gate call would stall the upload worker.
+    return OpenAI(api_key=settings.openai_api_key, timeout=settings.analysis_timeout_seconds)
 
 
 def check_food_present(image_bytes: bytes) -> bool:
-    """Quick gpt-4o-mini check: is there food in this image?"""
+    """Quick gpt-4o-mini check: is the person eating / about to eat what is
+    in front of them? (FOOD_GATE_PROMPT — deliberately stricter than "is
+    there food".)"""
     client = _get_client()
     image_data = base64.b64encode(image_bytes).decode("utf-8")
     resp = client.chat.completions.create(
@@ -65,7 +80,7 @@ def check_food_present(image_bytes: bytes) -> bool:
         messages=[{
             "role": "user",
             "content": [
-                {"type": "text", "text": "Is there any food or drink visible in this image? Reply only: YES or NO"},
+                {"type": "text", "text": FOOD_GATE_PROMPT},
                 {"type": "image_url", "image_url": {"url": f"data:image/webp;base64,{image_data}", "detail": "low"}}
             ]
         }],

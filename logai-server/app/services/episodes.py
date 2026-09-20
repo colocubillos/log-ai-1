@@ -2,8 +2,9 @@
 
 A necklace frame is never analyzed on its own. Frames that pass the cheap
 food gate are attached to the wearer's single open episode; once no food has
-been seen for EPISODE_IDLE_MINUTES the episode closes and is finalized as a
-whole (sampling a handful of the sharpest frames for the VLM).
+been seen for EPISODE_IDLE_MINUTES — or the episode has been open for
+EPISODE_MAX_MINUTES, whichever comes first — the episode closes and is
+finalized as a whole (sampling a handful of the sharpest frames for the VLM).
 
 State machine: open -> closed -> analyzed -> confirmed | dismissed.
 
@@ -28,6 +29,7 @@ from app.core.supabase import get_supabase_client
 from app.models.enums import AnalysisProvider, EpisodeState, MealSource
 from app.services.episode_analysis import (
     PROMPT_VERSION,
+    TIMEOUT_GRACE_SECONDS,
     EpisodeAnalysis,
     analyze_all,
     model_for,
@@ -42,6 +44,10 @@ ANALYSES_TABLE = "episode_analyses"
 
 PG_UNIQUE_VIOLATION = "23505"
 MAX_ANALYSIS_ATTEMPTS = 3
+# Slack added to a finalize's worst-case duration before a `closed` episode
+# whose row was touched that recently is considered abandoned (see
+# close_stale_episodes).
+IN_FLIGHT_SLACK_SECONDS = 60
 # Fraction of an episode's frames (the blurriest ones) dropped before sampling.
 SHARPNESS_DROP_FRACTION = 0.30
 
@@ -56,8 +62,8 @@ class FrameOutcome:
 
     action: "opened" | "attached" | "ignored"
     episode_id: the episode the frame now belongs to (None when ignored)
-    closed_episode_id: an idle episode that this frame's arrival closed, if
-        any — the caller is expected to finalize it.
+    closed_episode_id: an idle or over-cap episode that this frame's arrival
+        closed, if any — the caller is expected to finalize it.
     """
     action: str
     episode_id: str | None
@@ -91,6 +97,17 @@ def _idle_window(idle_minutes: int | None) -> timedelta:
     return timedelta(minutes=minutes)
 
 
+def _max_duration(max_minutes: int | None) -> timedelta:
+    minutes = settings.episode_max_minutes if max_minutes is None else max_minutes
+    return timedelta(minutes=minutes)
+
+
+def _in_flight_window() -> timedelta:
+    """How long after its last row update a `closed` episode is presumed to
+    still be inside a finalize (claim bump -> analysis -> transition)."""
+    return timedelta(seconds=settings.analysis_timeout_seconds + TIMEOUT_GRACE_SECONDS + IN_FLIGHT_SLACK_SECONDS)
+
+
 def _is_unique_violation(exc: APIError) -> bool:
     return str(getattr(exc, "code", "")) == PG_UNIQUE_VIOLATION
 
@@ -120,6 +137,18 @@ def is_idle(episode: dict, now: datetime, idle_minutes: int | None = None) -> bo
     """True once `now - last_food_at` reaches the idle window (inclusive)."""
     last_food_at = _parse_ts(episode["last_food_at"])
     return _as_utc(now) - last_food_at >= _idle_window(idle_minutes)
+
+
+def is_over_cap(episode: dict, now: datetime, max_minutes: int | None = None) -> bool:
+    """True once `now - opened_at` reaches EPISODE_MAX_MINUTES (inclusive).
+    Food that never leaves the frame — a bottle on the desk — keeps
+    last_food_at fresh forever; the cap is what ends such an episode."""
+    opened_at = _parse_ts(episode["opened_at"])
+    return _as_utc(now) - opened_at >= _max_duration(max_minutes)
+
+
+def should_close(episode: dict, now: datetime) -> bool:
+    return is_idle(episode, now) or is_over_cap(episode, now)
 
 
 # --- transitions ---------------------------------------------------------------
@@ -230,16 +259,18 @@ def handle_frame(
 ) -> FrameOutcome:
     """Route one necklace frame through the state machine.
 
-    * An open episode that has been idle for the window is closed first —
-      whether or not this frame shows food — and reported back so the
-      caller can finalize it.
+    * An open episode that has been idle for the window, or open for longer
+      than EPISODE_MAX_MINUTES, is closed first — whether or not this frame
+      shows food — and reported back so the caller can finalize it.
     * A non-food frame is otherwise ignored.
-    * A food frame attaches to the open episode, or opens a new one.
+    * A food frame attaches to the open episode, or opens a new one (also
+      right after closing an over-cap one, so a long sitting continues as a
+      fresh episode rather than being dropped).
     """
     closed_episode_id: str | None = None
     episode = get_open_episode(user_id)
 
-    if episode is not None and is_idle(episode, taken_at):
+    if episode is not None and should_close(episode, taken_at):
         if close_episode(episode["id"], taken_at) is not None:
             closed_episode_id = episode["id"]
         episode = None
@@ -343,7 +374,8 @@ def _sampled_photo_rows(sb, photo_ids: list[str]) -> list[dict]:
 
 def _analysis_row(episode_id: str, provider: str, result: EpisodeAnalysis | Exception) -> dict:
     """One episode_analyses row per provider. Failures store the exception
-    type only — never its message, which may echo request details."""
+    type only — never its message, which may echo request details — plus
+    the raw model text when the failure was a parse/truncation error."""
     if isinstance(result, EpisodeAnalysis):
         return {
             "episode_id": episode_id,
@@ -355,12 +387,18 @@ def _analysis_row(episode_id: str, provider: str, result: EpisodeAnalysis | Exce
             "latency_ms": result.latency_ms,
             "cost_usd": result.cost_usd,
         }
+    # Parse/truncation failures keep the model's text so a bad response can
+    # be inspected later (ResponseParseError.raw_text); other failures have
+    # nothing to keep.
     return {
         "episode_id": episode_id,
         "provider": provider,
         "model": model_for(provider),
         "prompt_version": PROMPT_VERSION,
-        "raw_response": {"text": "", "usage": {}},
+        "raw_response": {
+            "text": str(getattr(result, "raw_text", "") or ""),
+            "usage": dict(getattr(result, "usage", {}) or {}),
+        },
         "error": type(result).__name__,
     }
 
@@ -507,38 +545,71 @@ def finalize_episode(
 
 
 def close_stale_episodes(now: datetime) -> dict[str, list[str]]:
-    """Cron fallback: close every open episode idle past the window, and
-    list closed episodes still eligible for an analysis retry.
+    """Cron fallback: close every open episode idle past the window or open
+    past EPISODE_MAX_MINUTES, and list closed episodes still eligible for an
+    analysis retry.
+
+    A `closed` row whose updated_at is within analysis_timeout_seconds +
+    TIMEOUT_GRACE_SECONDS + IN_FLIGHT_SLACK_SECONDS of now is presumed to be
+    inside a finalize right now (the claim bump and the sampled_photo_ids
+    write both touch updated_at via trigger) and is left out of `retry`, so
+    two overlapping cron ticks cannot double-finalize the same episode.
 
     Returns {"closed": [ids closed by this call], "retry": [closed ids with
-    analysis_attempts < MAX_ANALYSIS_ATTEMPTS, excluding the ones above]}."""
+    analysis_attempts < MAX_ANALYSIS_ATTEMPTS, excluding the ones above and
+    the in-flight ones]}."""
     sb = get_supabase_client()
     now = _as_utc(now)
-    cutoff = _iso(now - _idle_window(None))
+    idle_cutoff = _iso(now - _idle_window(None))
+    cap_cutoff = _iso(now - _max_duration(None))
 
-    stale = (
+    idle = (
         sb.table(EPISODES_TABLE)
         .select("id, last_food_at")
         .eq("state", EpisodeState.OPEN)
-        .lte("last_food_at", cutoff)
+        .lte("last_food_at", idle_cutoff)
         .execute()
     )
+    over_cap = (
+        sb.table(EPISODES_TABLE)
+        .select("id, opened_at")
+        .eq("state", EpisodeState.OPEN)
+        .lte("opened_at", cap_cutoff)
+        .execute()
+    )
+    to_close = dict.fromkeys(row["id"] for row in list(idle.data or []) + list(over_cap.data or []))
     closed: list[str] = []
-    for row in stale.data or []:
-        if close_episode(row["id"], now) is not None:
-            closed.append(row["id"])
+    for episode_id in to_close:
+        if close_episode(episode_id, now) is not None:
+            closed.append(episode_id)
 
     pending = (
         sb.table(EPISODES_TABLE)
-        .select("id, analysis_attempts")
+        .select("id, analysis_attempts, updated_at")
         .eq("state", EpisodeState.CLOSED)
         .lt("analysis_attempts", MAX_ANALYSIS_ATTEMPTS)
         .execute()
     )
     already = set(closed)
+    in_flight_since = now - _in_flight_window()
     retry = [
         row["id"]
         for row in pending.data or []
-        if int(row.get("analysis_attempts") or 0) < MAX_ANALYSIS_ATTEMPTS and row["id"] not in already
+        if int(row.get("analysis_attempts") or 0) < MAX_ANALYSIS_ATTEMPTS
+        and row["id"] not in already
+        and not _touched_since(row, in_flight_since)
     ]
     return {"closed": closed, "retry": retry}
+
+
+def _touched_since(row: dict, moment: datetime) -> bool:
+    """True when the row's updated_at is strictly after `moment` (a row last
+    touched exactly one window ago is stale, mirroring is_idle). A row with
+    no usable updated_at is treated as untouched (eligible for retry)."""
+    value = row.get("updated_at")
+    if not value:
+        return False
+    try:
+        return _parse_ts(value) > moment
+    except (TypeError, ValueError):
+        return False

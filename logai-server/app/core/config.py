@@ -13,8 +13,11 @@ class Settings(BaseSettings):
 
     # Episode pipeline
     episode_idle_minutes: int = 7
+    # Hard cap on an open episode's duration: food that never leaves the
+    # frame (a bottle on the desk) must not keep an episode open forever.
+    episode_max_minutes: int = 75
     episode_max_frames: int = 7
-    episode_min_frames: int = 2
+    episode_min_frames: int = 4
     # Comma-separated, first entry is the primary provider whose result
     # becomes the episode's primary_analysis_id; the rest run as shadows.
     analysis_providers: str = "openai,gemini"
