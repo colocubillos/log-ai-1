@@ -12,7 +12,7 @@ import httpx
 import pytest
 from postgrest.exceptions import APIError
 from fastapi.testclient import TestClient
-from jose import jwt
+import jwt
 
 from app.core.config import settings
 from app.core.exceptions import unhandled_exception_handler

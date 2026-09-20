@@ -1,5 +1,5 @@
 import pytest
-from jose import jwt
+import jwt
 from app.core.config import settings
 from app.core.security import verify_jwt
 

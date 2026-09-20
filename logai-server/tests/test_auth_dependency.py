@@ -1,6 +1,6 @@
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
-from jose import jwt
+import jwt
 
 from app.core.config import settings
 from app.core.exceptions import AppException, app_exception_handler

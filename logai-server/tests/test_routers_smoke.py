@@ -2,7 +2,7 @@ import logging
 
 import pytest
 from fastapi.testclient import TestClient
-from jose import jwt
+import jwt
 from pydantic import ValidationError
 
 from app.core.config import settings
