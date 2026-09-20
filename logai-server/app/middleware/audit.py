@@ -8,7 +8,13 @@ from app.core.supabase import get_supabase_client
 logger = logging.getLogger(__name__)
 
 # Routes that access confidential+ data
-AUDITED_PREFIXES = ("/api/v1/meals", "/api/v1/profiles", "/api/v1/nutrition", "/api/v1/uploads")
+AUDITED_PREFIXES = (
+    "/api/v1/meals",
+    "/api/v1/profiles",
+    "/api/v1/nutrition",
+    "/api/v1/uploads",
+    "/api/v1/episodes",
+)
 
 
 def _write_audit_row(user_id, action, table_name, ip_address, user_agent):

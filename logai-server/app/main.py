@@ -8,7 +8,7 @@ from app.core.exceptions import (
     unhandled_exception_handler,
 )
 from app.core.logging import setup_logging
-from app.routers import profiles, uploads, meals, nutrition
+from app.routers import episodes, profiles, uploads, meals, nutrition
 from app.middleware.audit import AuditMiddleware
 
 
@@ -44,6 +44,7 @@ app.include_router(profiles.router)
 app.include_router(uploads.router)
 app.include_router(meals.router)
 app.include_router(nutrition.router)
+app.include_router(episodes.router)
 
 
 @app.get("/health")

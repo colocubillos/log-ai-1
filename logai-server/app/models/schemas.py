@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field
 from typing import Optional
-from app.models.enums import ActivityLevel, Goal, MealSource, Sex
+from app.models.enums import ActivityLevel, DismissReason, Goal, MealSource, Sex
 
 
 class ProfileUpdate(BaseModel):
@@ -90,3 +90,105 @@ class NutritionScoreResponse(BaseModel):
     total_carbs_g: float
     total_fat_g: float
     meal_count: int
+
+
+# --- Eating episodes ------------------------------------------------------------
+
+class ConfirmItem(BaseModel):
+    """One model-detected cart item the wearer keeps or removes; optional
+    overrides of what the model estimated."""
+    index: int = Field(ge=0, le=31)
+    keep: bool
+    consumed_fraction: Optional[float] = Field(default=None, ge=0, le=1)
+    dish_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+
+
+class AddedItem(BaseModel):
+    """An item the model missed. Macros are what was actually consumed."""
+    dish_name: str = Field(min_length=1, max_length=120)
+    consumed_fraction: float = Field(default=1.0, ge=0, le=1)
+    calories: int = Field(default=0, ge=0)
+    protein_g: int = Field(default=0, ge=0)
+    carbs_g: int = Field(default=0, ge=0)
+    fat_g: int = Field(default=0, ge=0)
+
+
+class EpisodeConfirmRequest(BaseModel):
+    items: list[ConfirmItem] = Field(default_factory=list, max_length=32)
+    added_items: list[AddedItem] = Field(default_factory=list, max_length=16)
+
+
+class EpisodeDismissRequest(BaseModel):
+    reason: DismissReason = DismissReason.NOT_EATING
+
+
+class NutritionBlockResponse(BaseModel):
+    calories: int = 0
+    protein_g: int = 0
+    carbs_g: int = 0
+    fat_g: int = 0
+    fiber_g: int = 0
+    sugar_g: int = 0
+    sodium_mg: int = 0
+    water_ml: int = 0
+
+
+class EpisodeCartItem(BaseModel):
+    index: int
+    dish_name: str
+    brand: Optional[str] = None
+    is_liquid: bool = False
+    detection_method: str
+    portion_size_start: str = ""
+    consumed_fraction: float
+    consumed_confidence: float
+    consumed_evidence: str = ""
+    nutrition_full_portion: NutritionBlockResponse
+    nutrition_consumed: NutritionBlockResponse
+
+
+class EpisodeFrame(BaseModel):
+    photo_id: str
+    taken_at: str
+    url: Optional[str] = None
+
+
+class EpisodeAnalysisSummary(BaseModel):
+    id: str
+    provider: str
+    model: str
+    prompt_version: str
+    latency_ms: Optional[int] = None
+    cost_usd: Optional[float] = None
+    wearer_eating: Optional[bool] = None
+    item_count: int = 0
+    error: Optional[str] = None
+
+
+class EpisodeSummary(BaseModel):
+    id: str
+    state: str
+    opened_at: str
+    last_food_at: str
+    closed_at: Optional[str] = None
+    frame_count: int
+    wearer_eating: Optional[bool] = None
+    wearer_confidence: Optional[float] = None
+    item_count: int = 0
+    thumbnail_url: Optional[str] = None
+    meal_id: Optional[str] = None
+
+
+class EpisodeDetail(EpisodeSummary):
+    frames: list[EpisodeFrame] = []
+    cart: list[EpisodeCartItem] = []
+    wearer_evidence: str = ""
+    episode_notes: str = ""
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    prompt_version: Optional[str] = None
+    analyses: list[EpisodeAnalysisSummary] = []
+
+
+class EpisodeListResponse(BaseModel):
+    episodes: list[EpisodeSummary]

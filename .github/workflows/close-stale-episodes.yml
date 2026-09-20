@@ -1,0 +1,29 @@
+# Cron fallback for the eating-episode pipeline: every 10 minutes ask the API
+# to close idle open episodes and re-finalize closed ones whose analysis is
+# still pending. The API authenticates the call with X-Cron-Secret.
+#
+# Repository secrets:
+#   API_URL      - base URL of the deployed API, no trailing slash
+#   CRON_SECRET  - must equal the server's CRON_SECRET setting
+name: Close stale eating episodes
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: close-stale-episodes
+  cancel-in-progress: false
+
+jobs:
+  close-stale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Close stale episodes
+        run: |
+          curl -fsS -X POST "${{ secrets.API_URL }}/api/v1/episodes/close-stale" \
+            -H "X-Cron-Secret: ${{ secrets.CRON_SECRET }}"
