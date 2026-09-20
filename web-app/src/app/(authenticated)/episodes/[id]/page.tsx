@@ -20,8 +20,13 @@ const DISMISS_REASONS: { value: DismissReason; label: string }[] = [
   { value: "other", label: "Other" },
 ];
 
+// A dismissed episode with no confirmation row was dismissed by the server
+// (finalize saw fewer than EPISODE_MIN_FRAMES frames), not by the wearer.
+const AUTO_DISMISSED_LABEL = "Auto-dismissed (too few photos)";
+
 function dismissReasonLabel(reason: string | null | undefined): string {
-  return DISMISS_REASONS.find((r) => r.value === reason)?.label ?? "Not eating";
+  if (reason == null) return AUTO_DISMISSED_LABEL;
+  return DISMISS_REASONS.find((r) => r.value === reason)?.label ?? reason;
 }
 
 function snapFraction(value: number): number {

@@ -3,15 +3,36 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { getAccessToken } from "@/lib/supabase/token";
-import type { EpisodeSummary } from "@/lib/types/episodes";
+import type { EpisodeState, EpisodeSummary } from "@/lib/types/episodes";
+
+// "In progress" is the only tab that spans two server states: `open`
+// (still recording) and `closed` (waiting for / inside analysis). The
+// detail page offers Finish now for the former and Dismiss for the latter.
+const IN_PROGRESS_STATES: readonly EpisodeState[] = ["open", "closed"];
 
 const TABS = [
-  { key: "analyzed", label: "To review" },
-  { key: "confirmed", label: "Confirmed" },
-  { key: "dismissed", label: "Dismissed" },
+  { key: "in_progress", label: "In progress", states: IN_PROGRESS_STATES },
+  { key: "analyzed", label: "To review", states: ["analyzed"] as readonly EpisodeState[] },
+  { key: "confirmed", label: "Confirmed", states: ["confirmed"] as readonly EpisodeState[] },
+  { key: "dismissed", label: "Dismissed", states: ["dismissed"] as readonly EpisodeState[] },
 ] as const;
 
 type TabKey = (typeof TABS)[number]["key"];
+
+const EMPTY_MESSAGE: Record<TabKey, string> = {
+  in_progress: "Nothing recording right now. Wear the necklace and eat something.",
+  analyzed: "No episodes waiting. Wear the necklace and eat something.",
+  confirmed: "No confirmed episodes yet.",
+  dismissed: "No dismissed episodes.",
+};
+
+function statesFor(tab: TabKey): readonly EpisodeState[] {
+  return TABS.find((t) => t.key === tab)?.states ?? [];
+}
+
+function byOpenedAtDesc(a: EpisodeSummary, b: EpisodeSummary): number {
+  return new Date(b.opened_at).getTime() - new Date(a.opened_at).getTime();
+}
 
 function formatTimeRange(openedAt: string, lastFoodAt: string): string {
   const opened = new Date(openedAt);
@@ -20,6 +41,21 @@ function formatTimeRange(openedAt: string, lastFoodAt: string): string {
   const isToday = opened.toDateString() === new Date().toDateString();
   const range = `${opened.toLocaleTimeString([], opts)}–${lastFood.toLocaleTimeString([], opts)}`;
   return isToday ? range : `${opened.toLocaleDateString()} ${range}`;
+}
+
+function ProgressPill({ state }: { state: string }) {
+  if (state === "open") {
+    return (
+      <span className="rounded-full bg-red-900 px-2 py-0.5 text-xs font-medium text-red-300">
+        Recording
+      </span>
+    );
+  }
+  return (
+    <span className="rounded-full bg-blue-900 px-2 py-0.5 text-xs font-medium text-blue-300">
+      Analyzing…
+    </span>
+  );
 }
 
 function EatingPill({
@@ -49,18 +85,19 @@ function EatingPill({
 }
 
 export default function EpisodesPage() {
-  const [tab, setTab] = useState<TabKey>("analyzed");
+  const [tab, setTab] = useState<TabKey>("in_progress");
   const [episodes, setEpisodes] = useState<EpisodeSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async (state: TabKey) => {
+  const load = useCallback(async (which: TabKey) => {
     setLoading(true);
     setError(null);
     try {
       const token = await getAccessToken();
-      const res = await api.getEpisodes(token, state);
-      setEpisodes(res.episodes);
+      // One request per server state; the API filters by a single `state`.
+      const pages = await Promise.all(statesFor(which).map((state) => api.getEpisodes(token, state)));
+      setEpisodes(pages.flatMap((page) => page.episodes).sort(byOpenedAtDesc));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load episodes");
     } finally {
@@ -105,7 +142,7 @@ export default function EpisodesPage() {
       {error && <p className="text-red-400">{error}</p>}
 
       {!loading && !error && episodes.length === 0 && (
-        <p className="text-gray-400">No episodes waiting. Wear the necklace and eat something.</p>
+        <p className="text-gray-400">{EMPTY_MESSAGE[tab]}</p>
       )}
 
       {!loading && !error && episodes.length > 0 && (
@@ -131,10 +168,16 @@ export default function EpisodesPage() {
                   <span className="truncate text-sm font-medium">
                     {formatTimeRange(ep.opened_at, ep.last_food_at)}
                   </span>
-                  <EatingPill wearerEating={ep.wearer_eating} />
+                  {tab === "in_progress" ? (
+                    <ProgressPill state={ep.state} />
+                  ) : (
+                    <EatingPill wearerEating={ep.wearer_eating} />
+                  )}
                 </div>
                 <p className="text-sm text-gray-400">
-                  {ep.frame_count} photos · {ep.item_count} items
+                  {tab === "in_progress"
+                    ? `${ep.frame_count} photos so far`
+                    : `${ep.frame_count} photos · ${ep.item_count} items`}
                 </p>
               </div>
             </a>
