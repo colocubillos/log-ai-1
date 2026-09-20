@@ -1,12 +1,15 @@
 """Image processing: EXIF stripping, compression, upload to Supabase Storage."""
 import io
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps, ImageStat
 from app.core.supabase import get_supabase_client
 from app.utils.storage import MEAL_PHOTOS_BUCKET, photo_storage_path
 
 
 MAX_DIMENSION = 1024
 JPEG_QUALITY = 80
+SHARPNESS_THUMBNAIL_PX = 256
+# 3x3 Laplacian kernel; variance of its response is a standard blur metric.
+_LAPLACIAN = ImageFilter.Kernel((3, 3), [0, 1, 0, 1, -4, 1, 0, 1, 0], scale=1)
 
 
 def strip_exif_and_compress(image_bytes: bytes) -> tuple[bytes, int, int]:
@@ -40,6 +43,30 @@ def strip_exif_and_compress(image_bytes: bytes) -> tuple[bytes, int, int]:
     compressed = buf.getvalue()
     final_w, final_h = clean.size
     return compressed, final_w, final_h
+
+
+def sharpness_score(image_bytes: bytes) -> float:
+    """Variance of the Laplacian on a 256px grayscale thumbnail: higher means
+    sharper, ~0 for a flat image. Returns 0.0 for anything Pillow cannot
+    decode so a corrupt frame is treated as maximally blurry, never raised."""
+    try:
+        img = Image.open(io.BytesIO(image_bytes))
+        gray = ImageOps.exif_transpose(img) or img
+        gray = gray.convert("L")
+        gray.thumbnail((SHARPNESS_THUMBNAIL_PX, SHARPNESS_THUMBNAIL_PX))
+        # Convert to 32-bit signed ints so the Laplacian keeps negative
+        # responses instead of clipping them to 0 in 8-bit "L" mode.
+        lap = gray.convert("I").filter(_LAPLACIAN)
+        # Pillow leaves the 1px border unfiltered (raw pixel values), which
+        # would give a flat image a spurious non-zero variance; crop it off.
+        w, h = lap.size
+        if w <= 2 or h <= 2:
+            return 0.0
+        lap = lap.crop((1, 1, w - 1, h - 1))
+        variance = ImageStat.Stat(lap).var[0]
+        return float(max(0.0, variance))
+    except Exception:
+        return 0.0
 
 
 def upload_to_storage(user_id: str, photo_id: str, image_bytes: bytes) -> str:

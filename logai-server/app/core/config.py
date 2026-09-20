@@ -10,6 +10,11 @@ class Settings(BaseSettings):
     openai_api_key: str
     port: int = 8080
 
+    # Episode pipeline
+    episode_idle_minutes: int = 7
+    episode_max_frames: int = 7
+    episode_min_frames: int = 2
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
 

@@ -9,8 +9,9 @@ from starlette.concurrency import run_in_threadpool
 from app.core.exceptions import AppException
 from app.core.security import resolve_upload_auth
 from app.core.supabase import get_supabase_client
-from app.services.image import strip_exif_and_compress, upload_to_storage
-from app.services.analysis import analyze_food
+from app.services.image import strip_exif_and_compress, upload_to_storage, sharpness_score
+from app.services.analysis import analyze_food, check_food_present
+from app.services.episodes import handle_frame, finalize_episode
 from app.services.meal_state import find_or_create_meal
 from app.services.nutrition import refresh_daily
 from app.models.enums import PhotoStatus
@@ -22,21 +23,35 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 
 def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str):
-    """Background task: analyze photo and create/update meal."""
+    """Background task.
+
+    Necklace frames are not analyzed individually: a cheap food gate decides
+    whether the frame joins the wearer's open eating episode, and the episode
+    is analyzed as a whole once it closes (services.episodes). Phone/web
+    one-shot uploads keep the legacy per-photo analyze -> meal path."""
+    closed_episode_id = None
     try:
         sb = get_supabase_client()
         sb.table("photos").update({"status": PhotoStatus.ANALYZING}).eq("id", photo_id).execute()
-        result = analyze_food(compressed)
-        if not result:
-            sb.table("photos").update({"status": PhotoStatus.COMPLETE}).eq("id", photo_id).execute()
-            return
 
-        meal_id, action = find_or_create_meal(user_id, result.get("dish_name", "unknown"), source, result)
-        sb.table("photos").update({
-            "status": PhotoStatus.COMPLETE,
-            "meal_id": meal_id,
-        }).eq("id", photo_id).execute()
-        logger.info("Photo %s: %s meal %s — %s", photo_id, action, meal_id, result.get("dish_name"))
+        if source == "necklace":
+            food_positive = check_food_present(compressed)
+            outcome = handle_frame(user_id, photo_id, datetime.now(timezone.utc), food_positive)
+            sb.table("photos").update({"status": PhotoStatus.COMPLETE}).eq("id", photo_id).execute()
+            closed_episode_id = outcome.closed_episode_id
+            logger.info("Photo %s: %s episode %s", photo_id, outcome.action, outcome.episode_id)
+        else:
+            result = analyze_food(compressed)
+            if not result:
+                sb.table("photos").update({"status": PhotoStatus.COMPLETE}).eq("id", photo_id).execute()
+                return
+
+            meal_id, action = find_or_create_meal(user_id, result.get("dish_name", "unknown"), source, result)
+            sb.table("photos").update({
+                "status": PhotoStatus.COMPLETE,
+                "meal_id": meal_id,
+            }).eq("id", photo_id).execute()
+            logger.info("Photo %s: %s meal %s — %s", photo_id, action, meal_id, result.get("dish_name"))
     except Exception as e:
         logger.error("Photo %s processing failed: %s", photo_id, type(e).__name__)
         try:
@@ -44,6 +59,17 @@ def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str):
             sb.table("photos").update({"status": PhotoStatus.FAILED}).eq("id", photo_id).execute()
         except Exception as e:
             logger.error("Photo %s: could not mark FAILED: %s", photo_id, type(e).__name__)
+        return
+
+    if source == "necklace":
+        # The frame is already COMPLETE; an episode that this frame closed is
+        # finalized separately so a finalize failure never marks the photo
+        # FAILED (the close-stale cron retries it).
+        if closed_episode_id:
+            try:
+                finalize_episode(closed_episode_id)
+            except Exception as e:
+                logger.warning("Episode %s: finalize failed: %s", closed_episode_id, type(e).__name__)
         return
 
     # The photo is already COMPLETE at this point — a nutrition_daily refresh
@@ -64,6 +90,7 @@ def _insert_photo_row(
     compressed_size: int,
     width: int,
     height: int,
+    sharpness: float,
 ):
     sb = get_supabase_client()
     sb.table("photos").insert({
@@ -76,6 +103,7 @@ def _insert_photo_row(
         "exif_stripped": True,
         "width": width,
         "height": height,
+        "sharpness": sharpness,
     }).execute()
 
 
@@ -95,6 +123,9 @@ async def upload_photo(
     except (UnidentifiedImageError, OSError):
         raise AppException(400, "Invalid image")
     compressed_size = len(compressed)
+    # Variance-of-Laplacian blur score, used to pick the frames an episode's
+    # analysis will look at. Computed once here so it is stored with the row.
+    sharpness = await run_in_threadpool(sharpness_score, compressed)
 
     photo_id = str(uuid.uuid4())
     storage_path = await run_in_threadpool(upload_to_storage, user["id"], photo_id, compressed)
@@ -108,6 +139,7 @@ async def upload_photo(
         compressed_size,
         width,
         height,
+        round(sharpness, 3),
     )
 
     # jwt callers upload from phone/web; device_key callers are necklace hardware.

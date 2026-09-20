@@ -1,8 +1,9 @@
 import io
 
-from PIL import Image
+import pytest
+from PIL import Image, ImageFilter
 
-from app.services.image import strip_exif_and_compress, MAX_DIMENSION
+from app.services.image import strip_exif_and_compress, sharpness_score, MAX_DIMENSION
 
 
 def _make_jpeg_with_exif(size=(2000, 1500)) -> bytes:
@@ -58,3 +59,46 @@ def test_strip_exif_and_compress_applies_orientation_before_stripping():
     assert (width, height) == (200, 300)
     assert result_img.size == (200, 300)
     assert dict(result_img.getexif()) == {}
+
+
+# --- sharpness_score ---------------------------------------------------------------
+
+def _detailed_image(size=(400, 400)) -> Image.Image:
+    """High-frequency checkerboard: lots of edges for the Laplacian to see."""
+    img = Image.new("L", size)
+    w, h = size
+    img.putdata([255 if ((x // 8) + (y // 8)) % 2 else 0 for y in range(h) for x in range(w)])
+    return img.convert("RGB")
+
+
+def _png_bytes(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_sharpness_score_blurred_copy_scores_lower_than_original():
+    original = _detailed_image()
+    blurred = original.filter(ImageFilter.GaussianBlur(radius=6))
+
+    sharp_score = sharpness_score(_png_bytes(original))
+    blur_score = sharpness_score(_png_bytes(blurred))
+
+    assert sharp_score > 0
+    assert blur_score < sharp_score
+    assert blur_score < sharp_score * 0.5  # a heavy blur is a clear drop, not noise
+
+
+def test_sharpness_score_solid_color_is_zero():
+    flat = Image.new("RGB", (300, 200), color=(90, 140, 200))
+    assert sharpness_score(_png_bytes(flat)) == pytest.approx(0.0, abs=1e-9)
+
+
+def test_sharpness_score_garbage_bytes_returns_zero_without_raising():
+    assert sharpness_score(b"definitely not an image") == 0.0
+    assert sharpness_score(b"") == 0.0
+
+
+def test_sharpness_score_works_on_the_webp_the_pipeline_stores():
+    compressed, _, _ = strip_exif_and_compress(_png_bytes(_detailed_image()))
+    assert sharpness_score(compressed) > 0

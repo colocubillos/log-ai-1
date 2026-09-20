@@ -40,3 +40,27 @@ class Goal(StrEnum):
     BODY_RECOMP = "body_recomp"
     MAINTAIN = "maintain"
     IMPROVE_HEALTH = "improve_health"
+
+
+class EpisodeState(StrEnum):
+    """Mirrors the eating_episodes.state DB check constraint.
+    Transitions: open -> closed -> analyzed -> confirmed | dismissed."""
+    OPEN = "open"
+    CLOSED = "closed"
+    ANALYZED = "analyzed"
+    CONFIRMED = "confirmed"
+    DISMISSED = "dismissed"
+
+
+class AnalysisProvider(StrEnum):
+    """Mirrors the episode_analyses.provider DB check constraint."""
+    OPENAI = "openai"
+    GEMINI = "gemini"
+
+
+class DismissReason(StrEnum):
+    """Mirrors the episode_confirmations.dismiss_reason DB check constraint."""
+    NOT_EATING = "not_eating"
+    FALSE_POSITIVE = "false_positive"
+    DUPLICATE = "duplicate"
+    OTHER = "other"

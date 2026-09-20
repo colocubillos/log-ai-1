@@ -1,4 +1,4 @@
-from app.services.meal_state import _sanitize_analysis
+from app.services.meal_state import _clamped_float, _sanitize_analysis
 
 
 def test_sanitize_clamps_portion_eaten_percent_above_range():
@@ -137,3 +137,20 @@ def test_find_or_create_meal_inserts_sanitized_dish_name_for_new_meal():
     assert item_rows[0]["brand"] is None
     assert item_rows[0]["calories"] == 0
     assert item_rows[0]["is_liquid"] is True
+
+
+# --- _clamped_float ---------------------------------------------------------------
+
+def test_clamped_float_clamps_and_coerces():
+    assert _clamped_float(1.7, default=0.5, lo=0.0, hi=1.0) == 1.0
+    assert _clamped_float(-3, default=0.5, lo=0.0, hi=1.0) == 0.0
+    assert _clamped_float("0.25", default=0.5, lo=0.0, hi=1.0) == 0.25
+    assert _clamped_float(1, default=0.5, lo=0.0, hi=1.0) == 1.0
+
+
+def test_clamped_float_rejects_bool_nan_and_garbage():
+    assert _clamped_float(True, default=0.5, lo=0.0, hi=1.0) == 0.5
+    assert _clamped_float(False, default=0.5, lo=0.0, hi=1.0) == 0.5
+    assert _clamped_float(float("nan"), default=0.5, lo=0.0, hi=1.0) == 0.5
+    assert _clamped_float("high", default=0.5, lo=0.0, hi=1.0) == 0.5
+    assert _clamped_float(None, default=0.5, lo=0.0, hi=1.0) == 0.5

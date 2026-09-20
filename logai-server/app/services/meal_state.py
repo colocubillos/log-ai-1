@@ -31,6 +31,19 @@ def _clamped_int(value, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, ivalue))
 
 
+def _clamped_float(value, default: float, lo: float, hi: float) -> float:
+    # bool is an int subclass; True/False are not meaningful numeric values.
+    if isinstance(value, bool):
+        return default
+    try:
+        fvalue = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if fvalue != fvalue:  # NaN never compares, so clamp it explicitly
+        return default
+    return max(lo, min(hi, fvalue))
+
+
 def _sanitize_dish_name(value) -> str:
     if not isinstance(value, str):
         return DEFAULT_DISH_NAME
