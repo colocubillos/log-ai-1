@@ -4,12 +4,12 @@
  * This is the firmware currently flashed on the collar.
  *
  * Every PHOTO_INTERVAL_MS the collar takes a JPEG photo and POSTs it to the
- * Railway backend (`/upload`) as multipart/form-data, field name "photo".
+ * Railway backend (`/api/v1/uploads`) as multipart/form-data, field name "photo".
  * The server runs the AI food detection — the collar does no processing.
  *
  * SETUP: copy `secrets.example.h` to `secrets.h` (same folder) and fill in the
  * WiFi network the collar should join (usually a phone's Personal Hotspot —
- * must be 2.4 GHz). `secrets.h` is gitignored.
+ * must be 2.4 GHz) and the device key. `secrets.h` is gitignored.
  *
  * Alternative: `../necklace_logai_ble/` streams photos over Bluetooth LE to a
  * phone relay page instead of using WiFi (experimental, not in use).
@@ -19,17 +19,19 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
-#include "secrets.h"  // defines WIFI_SSID and WIFI_PASSWORD
+#include "secrets.h"  // defines WIFI_SSID, WIFI_PASSWORD, and DEVICE_KEY
 
 const char* ssid = WIFI_SSID;
 const char* password = WIFI_PASSWORD;
-const char* serverUrl = "https://log-ai-1-production.up.railway.app/upload";
+// TODO: replace with the real Railway host once it's known.
+const char* serverUrl = "https://REPLACE-WITH-RAILWAY-HOST/api/v1/uploads";
 
-// Which account this necklace belongs to. Empty ("") = no owner key, so the
-// server broadcasts its photos to BOTH demo accounts (colo + rishi). To send to
-// only one account, set this to that user's key (e.g. "rishi-necklace-2b8e4d1a").
-// Valid keys are listed in DEVICE_KEYS in logai-server/server.py.
-const char* deviceKey = "";
+// Identifies this necklace to the FastAPI backend and determines which
+// account its photos are attributed to. Required — the server returns 401
+// without it. Generate one with:
+//   cd logai-server && .venv/bin/python -m scripts.seed_device_key --user-id <uuid>
+// and paste the printed key into secrets.h as DEVICE_KEY.
+const char* deviceKey = DEVICE_KEY;
 
 // Time between photos, in milliseconds.
 #define PHOTO_INTERVAL_MS 10000
@@ -139,9 +141,7 @@ void sendPhoto() {
   String boundary = "----logai";
   String contentType = "multipart/form-data; boundary=" + boundary;
   http.addHeader("Content-Type", contentType);
-  if (strlen(deviceKey) > 0) {  // empty key -> no header -> server broadcasts to all demo accounts
-    http.addHeader("Authorization", String("Bearer ") + deviceKey);
-  }
+  http.addHeader("Authorization", String("Bearer ") + deviceKey);
 
   String bodyStart = "--" + boundary + "\r\n";
   bodyStart += "Content-Disposition: form-data; name=\"photo\"; filename=\"photo.jpg\"\r\n";
@@ -165,6 +165,7 @@ void sendPhoto() {
     Serial.println("Server: " + response);
   } else {
     Serial.println("Server error: " + String(httpCode));
+    Serial.println("Server response: " + http.getString());
   }
 
   http.end();

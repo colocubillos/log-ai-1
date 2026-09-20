@@ -99,3 +99,21 @@ def test_verify_jwt_hs256_without_secret_rejected(monkeypatch):
     with pytest.raises(AppException) as exc_info:
         verify_jwt(token)
     assert exc_info.value.status_code == 401
+
+
+def test_verify_jwt_jwks_client_error_rejected(monkeypatch):
+    # get_signing_key_from_jwt can raise PyJWKClientError (e.g. JWKS fetch
+    # failure, unknown kid) — this must surface as a generic 401, not a 500.
+    private_key, _ = _new_keypair()
+    kid = "test-kid-missing"
+
+    class _FailingJWKClient:
+        def get_signing_key_from_jwt(self, token):
+            raise pyjwt.exceptions.PyJWKClientError("no key")
+
+    monkeypatch.setattr("app.core.security._get_jwks_client", lambda: _FailingJWKClient())
+
+    token = _mint(private_key, kid, {"sub": "user-es256", "iss": ISSUER})
+    with pytest.raises(AppException) as exc_info:
+        verify_jwt(token)
+    assert exc_info.value.status_code == 401
