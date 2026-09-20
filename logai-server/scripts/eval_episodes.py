@@ -24,10 +24,12 @@ Predictions come from one of three sources, chosen on the command line:
 Scoring is identical for every source (see score_episode). All scoring
 helpers are pure and importable; tests/test_eval_scoring.py covers them.
 
-Caveat: the primary provider's logged predictions are what the wearer saw
-in the cart and edited from, so scoring them --from-logged is anchored and
-flatters that provider. Rerun, the shadow provider and the legacy baseline
-are the fair comparison.
+Caveat: the analysis row the wearer confirmed from is what they saw in the
+cart and edited, so scoring that row --from-logged is anchored and flatters
+it. Each such episode is marked A. --from-logged prefers exactly that row
+(then the episode's primary row, then the newest) so a later --persist
+rerun cannot silently take its place. Rerun, the shadow provider and the
+legacy baseline are the fair comparison.
 
 Usage (from logai-server/):
     .venv/bin/python -m scripts.eval_episodes --from-logged --provider gemini
@@ -47,7 +49,6 @@ from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from typing import Any
 
-from app.core.config import settings
 from app.core.supabase import get_supabase_client
 from app.models.enums import AnalysisProvider, DismissReason, EpisodeState
 from app.services.analysis import analyze_food
@@ -73,6 +74,10 @@ CONFIRMATIONS_TABLE = "episode_confirmations"
 
 SOURCE_USER = "user"
 MATCH_THRESHOLD = 0.6
+
+ITEMS_SCORED = "scored"
+ITEMS_BOTH_EMPTY = "both_empty"
+ITEMS_UNDEFINED = "truth_items_undefined"
 
 MODE_RERUN = "rerun"
 MODE_LOGGED = "logged"
@@ -109,19 +114,33 @@ def name_similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
+def _name_forms(item: dict) -> tuple[str, str]:
+    """(brand-stripped, raw) normalized names for one item."""
+    return (
+        normalize_name(item.get("dish_name"), item.get("brand")),
+        normalize_name(item.get("dish_name")),
+    )
+
+
+def item_similarity(a: dict, b: dict) -> float:
+    """Best of the brand-stripped and the raw comparison. Providers populate
+    `brand` inconsistently ("Coca-Cola Zero"/brand Coca-Cola vs "Coca-Cola
+    Zero"/brand None); one-sided stripping must not break an identical name."""
+    (a_stripped, a_raw), (b_stripped, b_raw) = _name_forms(a), _name_forms(b)
+    return max(name_similarity(a_stripped, b_stripped), name_similarity(a_raw, b_raw))
+
+
 def match_items(pred: list[dict], truth: list[dict], threshold: float = MATCH_THRESHOLD) -> list[dict]:
     """Greedy best-first one-to-one matching on normalized dish names.
 
-    Every (pred, truth) pair is scored with difflib's ratio; pairs are taken
+    Every (pred, truth) pair is scored with item_similarity; pairs are taken
     from the highest score down, skipping any pair whose pred or truth item
     is already matched, and stopping below `threshold`. Returns
     [{"pred_index", "truth_index", "score"}] sorted by pred_index."""
-    pred_names = [normalize_name(p.get("dish_name"), p.get("brand")) for p in pred]
-    truth_names = [normalize_name(t.get("dish_name"), t.get("brand")) for t in truth]
     candidates = [
-        (name_similarity(pn, tn), i, j)
-        for i, pn in enumerate(pred_names)
-        for j, tn in enumerate(truth_names)
+        (item_similarity(p, t), i, j)
+        for i, p in enumerate(pred)
+        for j, t in enumerate(truth)
     ]
     # Highest score first; ties break on the earliest pred, then truth, index.
     candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
@@ -165,9 +184,12 @@ def truth_from_confirmation(episode: dict, confirmation: dict) -> dict:
 
     wearer_eating: True (confirmed, >= 1 final item), False (dismissed as
     not_eating), None otherwise (excluded from the wearer metric).
-    items: the confirmed final_items (empty for a dismissal)."""
+    items: the confirmed final_items; [] for a not_eating dismissal (nothing
+    was eaten, so nothing should be predicted); None for any other dismissal
+    (duplicate / false_positive / other say nothing about what was on the
+    table, so the items are UNKNOWN and item metrics are undefined)."""
     state = str(episode.get("state") or "")
-    items = list(confirmation.get("final_items") or [])
+    items: list[dict] | None = list(confirmation.get("final_items") or [])
     reason = confirmation.get("dismiss_reason")
 
     wearer: bool | None = None
@@ -175,6 +197,8 @@ def truth_from_confirmation(episode: dict, confirmation: dict) -> dict:
         wearer = True
     elif state == EpisodeState.DISMISSED and reason == DismissReason.NOT_EATING:
         wearer = False
+    elif state == EpisodeState.DISMISSED:
+        items = None
 
     return {
         "wearer_eating": wearer,
@@ -189,16 +213,45 @@ def score_episode(truth: dict, pred: dict, threshold: float = MATCH_THRESHOLD) -
 
     * wearer_correct: pred wearer_eating == truth wearer_eating; None when
       either side is undefined.
+    * item_status: "scored", "both_empty" (nothing predicted, nothing
+      confirmed — already credited through wearer accuracy, so P/R are None
+      rather than a free 1.0) or "truth_items_undefined" (the dismissal
+      reason says nothing about what was on the table; every item metric is
+      None and the episode is left out of the item counts).
     * precision = matched / len(pred items); recall = matched / len(truth
-      items). Both are 1.0 when both lists are empty. A 0/0 with the other
-      list non-empty is None (excluded from the mean) so an empty prediction
-      against a real cart is scored by recall = 0, not by a fake precision.
+      items). A 0/0 with the other list non-empty is None (excluded from the
+      mean) so an empty prediction against a real cart is scored by
+      recall = 0, not by a fake precision. Mean precision is therefore
+      conditional on the model having predicted something; the pooled micro
+      metrics in aggregate() are the denominator-immune view.
     * User-added truth items (source == "user") are never matched: the
       model did not predict them, so they count as recall misses.
     * fraction_abs_errors / calorie_abs_errors: |pred - truth| over matched
       pairs, on consumed_fraction and consumed calories."""
-    truth_items = list(truth.get("items") or [])
     pred_items = list(pred.get("items") or [])
+    truth_wearer = truth.get("wearer_eating")
+    pred_wearer = pred.get("wearer_eating")
+    wearer_correct = None
+    if truth_wearer is not None and pred_wearer is not None:
+        wearer_correct = bool(pred_wearer) == bool(truth_wearer)
+
+    if truth.get("items") is None:
+        return {
+            "wearer_correct": wearer_correct,
+            "item_status": ITEMS_UNDEFINED,
+            "precision": None,
+            "recall": None,
+            "n_pred": None,
+            "n_truth": None,
+            "n_truth_user_added": None,
+            "n_matched": None,
+            "matches": [],
+            "fraction_abs_errors": [],
+            "calorie_abs_errors": [],
+            "mae_fraction": None,
+            "mae_calories": None,
+        }
+    truth_items = list(truth["items"])
 
     model_truth = [(j, t) for j, t in enumerate(truth_items) if t.get("source") != SOURCE_USER]
     raw_matches = match_items(pred_items, [t for _, t in model_truth], threshold)
@@ -209,12 +262,9 @@ def score_episode(truth: dict, pred: dict, threshold: float = MATCH_THRESHOLD) -
 
     matched = len(matches)
     n_pred, n_truth = len(pred_items), len(truth_items)
-    if n_pred == 0 and n_truth == 0:
-        precision: float | None = 1.0
-        recall: float | None = 1.0
-    else:
-        precision = (matched / n_pred) if n_pred else None
-        recall = (matched / n_truth) if n_truth else None
+    item_status = ITEMS_BOTH_EMPTY if (n_pred == 0 and n_truth == 0) else ITEMS_SCORED
+    precision = (matched / n_pred) if n_pred else None
+    recall = (matched / n_truth) if n_truth else None
 
     fraction_errors = [
         abs(_fraction(pred_items[m["pred_index"]]) - _fraction(truth_items[m["truth_index"]]))
@@ -225,14 +275,9 @@ def score_episode(truth: dict, pred: dict, threshold: float = MATCH_THRESHOLD) -
         for m in matches
     ]
 
-    truth_wearer = truth.get("wearer_eating")
-    pred_wearer = pred.get("wearer_eating")
-    wearer_correct = None
-    if truth_wearer is not None and pred_wearer is not None:
-        wearer_correct = bool(pred_wearer) == bool(truth_wearer)
-
     return {
         "wearer_correct": wearer_correct,
+        "item_status": item_status,
         "precision": precision,
         "recall": recall,
         "n_pred": n_pred,
@@ -248,10 +293,15 @@ def score_episode(truth: dict, pred: dict, threshold: float = MATCH_THRESHOLD) -
 
 
 def aggregate(episode_scores: list[dict], costs: list[float] | None = None) -> dict:
-    """Roll per-episode scores up. Precision/recall are means over episodes
-    where they are defined; F1 is computed from those means; MAEs pool
-    every matched pair across episodes (so an episode with more items
-    weighs more, which is what a per-item error should do)."""
+    """Roll per-episode scores up.
+
+    mean_precision / mean_recall are means over episodes where each is
+    defined (so mean precision is conditional on the model predicting
+    something) and f1 comes from those means. micro_precision /
+    micro_recall / micro_f1 pool matched, predicted and truth items across
+    every item-scored episode, so a model that predicts nothing cannot earn
+    precision it did not pay for. MAEs pool every matched pair (an episode
+    with more items weighs more, which is what a per-item error should do)."""
     wearer = [s["wearer_correct"] for s in episode_scores if s.get("wearer_correct") is not None]
     precisions = [s["precision"] for s in episode_scores if s.get("precision") is not None]
     recalls = [s["recall"] for s in episode_scores if s.get("recall") is not None]
@@ -264,19 +314,35 @@ def aggregate(episode_scores: list[dict], costs: list[float] | None = None) -> d
     if mean_p is not None and mean_r is not None and (mean_p + mean_r) > 0:
         f1 = 2 * mean_p * mean_r / (mean_p + mean_r)
 
+    item_scored = [s for s in episode_scores if s.get("item_status") != ITEMS_UNDEFINED]
+    n_truth_items = sum(int(s.get("n_truth") or 0) for s in item_scored)
+    n_pred_items = sum(int(s.get("n_pred") or 0) for s in item_scored)
+    n_matched = sum(int(s.get("n_matched") or 0) for s in item_scored)
+    micro_p = (n_matched / n_pred_items) if n_pred_items else None
+    micro_r = (n_matched / n_truth_items) if n_truth_items else None
+    micro_f1 = None
+    if micro_p is not None and micro_r is not None and (micro_p + micro_r) > 0:
+        micro_f1 = 2 * micro_p * micro_r / (micro_p + micro_r)
+
     cost_values = [c for c in (costs or []) if c is not None]
     return {
         "n_episodes": len(episode_scores),
         "n_wearer_scored": len(wearer),
+        "n_items_scored": sum(1 for s in item_scored if s.get("item_status") == ITEMS_SCORED),
+        "n_items_undefined": len(episode_scores) - len(item_scored),
         "wearer_accuracy": (sum(1 for w in wearer if w) / len(wearer)) if wearer else None,
         "mean_precision": mean_p,
         "mean_recall": mean_r,
         "f1": f1,
+        "micro_precision": micro_p,
+        "micro_recall": micro_r,
+        "micro_f1": micro_f1,
         "mae_fraction": _mean(fraction_errors),
         "mae_calories": _mean(calorie_errors),
         "n_matched_pairs": len(fraction_errors),
-        "n_truth_items": sum(int(s.get("n_truth", 0)) for s in episode_scores),
-        "n_pred_items": sum(int(s.get("n_pred", 0)) for s in episode_scores),
+        "n_matched_items": n_matched,
+        "n_truth_items": n_truth_items,
+        "n_pred_items": n_pred_items,
         "total_cost_usd": round(sum(cost_values), 6) if cost_values else None,
     }
 
@@ -330,8 +396,11 @@ def replay_legacy(detections: list[tuple[datetime, dict | None]]) -> list[dict]:
     window = timedelta(minutes=DUPLICATE_WINDOW_MINUTES)
     meals: list[dict] = []  # {"started_at": datetime, "items": [item]}
 
+    # Key on the timestamp only: photos.created_at is transaction time, so
+    # ties are common and a tuple sort would try to compare the dicts.
     ordered = sorted(
-        ((ts if isinstance(ts, datetime) else _parse_ts(ts)), det) for ts, det in detections
+        (((ts if isinstance(ts, datetime) else _parse_ts(ts)), det) for ts, det in detections),
+        key=lambda pair: pair[0],
     )
     for taken_at, detection in ordered:
         if not detection:
@@ -419,9 +488,10 @@ def fetch_truth_rows(
     return pairs
 
 
-def fetch_logged_analyses(sb, episode_ids: list[str], provider: str, prompt_version: str) -> dict[str, dict]:
-    """Most recent parsed analysis per episode for (provider, prompt_version)."""
-    latest: dict[str, dict] = {}
+def fetch_logged_analyses(sb, episode_ids: list[str], provider: str, prompt_version: str) -> dict[str, list[dict]]:
+    """Every parsed analysis row per episode for (provider, prompt_version),
+    newest first. Selection between them is select_logged_row's job."""
+    rows: dict[str, list[dict]] = {}
     for chunk in _chunks(episode_ids):
         res = (
             sb.table(ANALYSES_TABLE)
@@ -435,15 +505,30 @@ def fetch_logged_analyses(sb, episode_ids: list[str], provider: str, prompt_vers
         for row in res.data or []:
             if row.get("parsed") is None:
                 continue
-            if row["episode_id"] not in latest:
-                latest[row["episode_id"]] = row
-    return latest
+            rows.setdefault(row["episode_id"], []).append(row)
+    for episode_rows in rows.values():
+        episode_rows.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+    return rows
+
+
+def select_logged_row(rows: list[dict], confirmation_analysis_id, primary_analysis_id) -> dict | None:
+    """Pick the row to score from the (provider, prompt_version) candidates:
+    the row the wearer confirmed from, else the episode's primary row, else
+    the newest. Without this, a later --persist rerun (which becomes the
+    newest row) would silently displace the row the cart was built from."""
+    if not rows:
+        return None
+    by_id = {r.get("id"): r for r in rows}
+    for wanted in (confirmation_analysis_id, primary_analysis_id):
+        if wanted and wanted in by_id:
+            return by_id[wanted]
+    return rows[0]
 
 
 # --- prediction sources -------------------------------------------------------------
 
 def _pred(mode: str, wearer: bool | None, items: list[dict], **extra) -> dict:
-    pred = {"mode": mode, "wearer_eating": wearer, "items": items, "error": None, "cost_usd": None}
+    pred = {"mode": mode, "wearer_eating": wearer, "items": items, "error": None, "cost_usd": None, "anchored": False}
     pred.update(extra)
     return pred
 
@@ -452,7 +537,12 @@ def _pred_error(mode: str, error: str) -> dict:
     return _pred(mode, None, [], error=error, skipped=True)
 
 
-def predict_logged(episode: dict, logged: dict | None) -> dict:
+def predict_logged(episode: dict, confirmation: dict, rows: list[dict] | None) -> dict:
+    """Score a stored row. `anchored` marks the row the wearer edited the
+    cart from: its "prediction" is what truth was derived from, so its
+    scores measure how much the wearer changed, not how right the model was."""
+    confirmation_analysis_id = confirmation.get("analysis_id")
+    logged = select_logged_row(rows or [], confirmation_analysis_id, episode.get("primary_analysis_id"))
     if logged is None:
         return _pred_error(MODE_LOGGED, "no_logged_analysis")
     parsed = logged.get("parsed") or {}
@@ -463,6 +553,7 @@ def predict_logged(episode: dict, logged: dict | None) -> dict:
         items_from_parsed(parsed),
         analysis_id=logged.get("id"),
         cost_usd=logged.get("cost_usd"),
+        anchored=bool(confirmation_analysis_id) and logged.get("id") == confirmation_analysis_id,
     )
 
 
@@ -533,7 +624,7 @@ def _truth_view(truth: dict) -> dict:
         "wearer_eating": truth["wearer_eating"],
         "state": truth["state"],
         "dismiss_reason": truth["dismiss_reason"],
-        "items": [
+        "items": None if truth["items"] is None else [
             {
                 "dish_name": t.get("dish_name"),
                 "brand": t.get("brand"),
@@ -578,7 +669,7 @@ def run(sb, args) -> dict:
     for episode, confirmation in pairs:
         truth = truth_from_confirmation(episode, confirmation)
         if mode == MODE_LOGGED:
-            pred = predict_logged(episode, logged.get(episode["id"]))
+            pred = predict_logged(episode, confirmation, logged.get(episode["id"]))
         elif mode == MODE_LEGACY:
             pred = predict_legacy(sb, episode)
         else:
@@ -604,8 +695,8 @@ def run(sb, args) -> dict:
 
     agg = aggregate(scores, costs if mode == MODE_RERUN else None)
     agg["n_skipped"] = skipped
+    agg["n_anchored"] = sum(1 for e in episodes_out if e["pred"].get("anchored"))
 
-    primary = (settings.analysis_providers_list or [AnalysisProvider.OPENAI])[0]
     return {
         "config": {
             "mode": mode,
@@ -618,7 +709,7 @@ def run(sb, args) -> dict:
             "user_id": args.user_id,
             "episode_ids": episode_ids,
             "persist": bool(args.persist),
-            "anchored": mode == MODE_LOGGED and provider == primary,
+            "anchored": agg["n_anchored"] > 0,
             "generated_at": datetime.now(timezone.utc).isoformat(),
         },
         "aggregate": agg,
@@ -652,43 +743,56 @@ def render_table(report: dict) -> str:
     lines.append(header)
     if cfg.get("anchored"):
         lines.append(
-            "NOTE: these are the primary provider's logged predictions — the wearer edited the cart from "
-            "them, so truth is anchored to this output and the numbers flatter it. Compare with rerun, "
-            "the shadow provider or --baseline legacy."
+            f"NOTE: {agg.get('n_anchored', 0)} episode(s) marked A are scored on the very analysis row the "
+            "wearer edited the cart from, so truth is anchored to that output and their numbers flatter it. "
+            "Compare with rerun, the shadow provider or --baseline legacy."
         )
     lines.append("")
-    cols = f"{'episode':<8} {'date':<10} {'truth':<5} {'pred':<4} {'P':>6} {'R':>6} {'MAEfr':>6} {'MAEkc':>7} {'np/nt':>6}"
+    cols = f"{'episode':<8} {'date':<10} {'truth':<5} {'pred':<4} {'A':<1} {'P':>6} {'R':>6} {'MAEfr':>6} {'MAEkc':>7} {'np/nt':>6}"
     lines.append(cols)
     lines.append("-" * len(cols))
     for ep in report["episodes"]:
         m = ep["metrics"]
         date = str(ep.get("opened_at") or "")[:10]
         truth_eating = _fmt_bool(ep["truth"]["wearer_eating"])
+        anchored = "A" if ep["pred"].get("anchored") else " "
         if m is None:
             lines.append(
-                f"{ep['episode_id'][:8]:<8} {date:<10} {truth_eating:<5} {'-':<4} "
+                f"{ep['episode_id'][:8]:<8} {date:<10} {truth_eating:<5} {'-':<4} {anchored} "
                 f"{'skipped':>28}  ({ep['pred'].get('error')})"
             )
             continue
+        note = ""
+        if m.get("item_status") == ITEMS_UNDEFINED:
+            counts = f"{len(ep['pred'].get('items', []))}/-"
+            note = f"  ({ITEMS_UNDEFINED})"
+        else:
+            counts = f"{m['n_pred']}/{m['n_truth']}"
+            if m.get("item_status") == ITEMS_BOTH_EMPTY:
+                note = f"  ({ITEMS_BOTH_EMPTY})"
         lines.append(
-            f"{ep['episode_id'][:8]:<8} {date:<10} {truth_eating:<5} {_fmt_bool(ep['pred']['wearer_eating']):<4} "
+            f"{ep['episode_id'][:8]:<8} {date:<10} {truth_eating:<5} {_fmt_bool(ep['pred']['wearer_eating']):<4} {anchored} "
             f"{_fmt_num(m['precision'])} {_fmt_num(m['recall'])} {_fmt_num(m['mae_fraction'])} "
-            f"{_fmt_num(m['mae_calories'], 0, 7)} {str(m['n_pred']) + '/' + str(m['n_truth']):>6}"
+            f"{_fmt_num(m['mae_calories'], 0, 7)} {counts:>6}{note}"
         )
     lines.append("-" * len(cols))
     lines.append(
         f"{'ALL':<8} {'n=' + str(agg['n_episodes']):<10} "
-        f"{'acc ' + _pct(agg['wearer_accuracy']):<10} "
+        f"{'acc ' + _pct(agg['wearer_accuracy']):<10} {' '} "
         f"{_fmt_num(agg['mean_precision'])} {_fmt_num(agg['mean_recall'])} {_fmt_num(agg['mae_fraction'])} "
         f"{_fmt_num(agg['mae_calories'], 0, 7)} {str(agg['n_pred_items']) + '/' + str(agg['n_truth_items']):>6}"
     )
     lines.append("")
     lines.append(
         f"wearer accuracy {_pct(agg['wearer_accuracy'])} over {agg['n_wearer_scored']} scored | "
-        f"P {_fmt_num(agg['mean_precision']).strip()} R {_fmt_num(agg['mean_recall']).strip()} "
-        f"F1 {_fmt_num(agg['f1']).strip()} | MAE fraction {_fmt_num(agg['mae_fraction']).strip()} "
+        f"mean P {_fmt_num(agg['mean_precision']).strip()} R {_fmt_num(agg['mean_recall']).strip()} "
+        f"F1 {_fmt_num(agg['f1']).strip()} | "
+        f"micro P {_fmt_num(agg['micro_precision']).strip()} R {_fmt_num(agg['micro_recall']).strip()} "
+        f"F1 {_fmt_num(agg['micro_f1']).strip()} "
+        f"({agg['n_matched_items']} matched / {agg['n_pred_items']} pred / {agg['n_truth_items']} truth items) | "
+        f"MAE fraction {_fmt_num(agg['mae_fraction']).strip()} "
         f"MAE kcal {_fmt_num(agg['mae_calories'], 0).strip()} over {agg['n_matched_pairs']} matched pairs | "
-        f"skipped {agg['n_skipped']}"
+        f"item-scored {agg['n_items_scored']}, truth-undefined {agg['n_items_undefined']}, skipped {agg['n_skipped']}"
     )
     if agg.get("total_cost_usd") is not None:
         lines.append(f"rerun cost: ${agg['total_cost_usd']:.4f}")
@@ -718,6 +822,14 @@ def validate_args(args) -> None:
         raise SystemExit("--from-logged and --baseline are mutually exclusive")
     if args.persist and (args.from_logged or args.baseline):
         raise SystemExit("--persist only applies to rerun mode")
+    if args.baseline == "legacy" and args.provider != AnalysisProvider.OPENAI:
+        raise SystemExit("--baseline legacy always uses the OpenAI single-frame path; drop --provider")
+    if not args.from_logged and not args.baseline and args.prompt_version != PROMPT_VERSION:
+        print(
+            f"warning: rerun mode always uses the current prompt ({PROMPT_VERSION}); "
+            f"--prompt-version {args.prompt_version} is ignored",
+            file=sys.stderr,
+        )
     if args.since:
         try:
             _parse_ts(args.since)

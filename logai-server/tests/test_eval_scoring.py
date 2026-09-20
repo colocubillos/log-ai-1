@@ -12,6 +12,7 @@ from scripts.eval_episodes import (
     predict_logged,
     replay_legacy,
     score_episode,
+    select_logged_row,
     truth_from_confirmation,
 )
 
@@ -115,6 +116,17 @@ def test_match_items_uses_brand_stripping_on_both_sides():
     assert len(match_items(pred, truth)) == 1
 
 
+def test_match_items_identical_names_match_when_only_one_side_has_brand():
+    # Providers populate `brand` differently; one-sided stripping must not
+    # turn "coca cola zero" vs "zero" (ratio 0.44) into a miss.
+    pred = [_item("Coca-Cola Zero", brand="Coca-Cola")]
+    truth = [_item("Coca-Cola Zero", brand=None)]
+    matches = match_items(pred, truth)
+    assert len(matches) == 1
+    assert matches[0]["score"] == 1.0
+    assert len(match_items(truth, pred)) == 1
+
+
 # --- score_episode -----------------------------------------------------------------------
 
 def test_score_episode_precision_recall_with_user_added_miss():
@@ -157,13 +169,31 @@ def test_score_episode_user_added_item_is_never_matched_even_if_named_alike():
     assert s["precision"] == 0.0
 
 
-def test_score_episode_both_empty():
+def test_score_episode_both_empty_is_excluded_from_item_metrics():
     s = score_episode({"wearer_eating": False, "items": []}, {"wearer_eating": False, "items": []})
-    assert s["precision"] == 1.0
-    assert s["recall"] == 1.0
+    assert s["item_status"] == "both_empty"
+    assert s["precision"] is None  # credited via wearer accuracy, not a free 1.0
+    assert s["recall"] is None
     assert s["wearer_correct"] is True
+    assert s["n_pred"] == 0 and s["n_truth"] == 0 and s["n_matched"] == 0
     assert s["mae_fraction"] is None
     assert s["mae_calories"] is None
+
+
+def test_score_episode_truth_items_undefined():
+    truth = truth_from_confirmation({"state": "dismissed"}, {"final_items": [], "dismiss_reason": "duplicate"})
+    s = score_episode(truth, {"wearer_eating": True, "items": [_item("toast")]})
+    assert s["item_status"] == "truth_items_undefined"
+    assert s["precision"] is None and s["recall"] is None
+    assert s["n_pred"] is None and s["n_truth"] is None and s["n_matched"] is None
+    assert s["matches"] == []
+    assert s["wearer_correct"] is None
+
+
+def test_score_episode_scored_status():
+    s = score_episode({"wearer_eating": True, "items": [_item("toast")]}, {"wearer_eating": True, "items": [_item("toast")]})
+    assert s["item_status"] == "scored"
+    assert s["precision"] == 1.0 and s["recall"] == 1.0
 
 
 def test_score_episode_pred_non_empty_truth_empty():
@@ -201,52 +231,86 @@ def test_truth_confirmed_with_no_items_is_undefined():
     assert truth["wearer_eating"] is None
 
 
-def test_truth_dismissed_not_eating_is_false():
+def test_truth_dismissed_not_eating_is_false_with_empty_items():
     truth = truth_from_confirmation({"state": "dismissed"}, {"final_items": [], "dismiss_reason": "not_eating"})
     assert truth["wearer_eating"] is False
-    assert truth["items"] == []
+    assert truth["items"] == []  # nothing eaten => predicting nothing is correct
 
 
 @pytest.mark.parametrize("reason", ["duplicate", "false_positive", "other", None])
-def test_truth_dismissed_other_reasons_are_excluded(reason):
+def test_truth_dismissed_other_reasons_have_unknown_items(reason):
     truth = truth_from_confirmation({"state": "dismissed"}, {"final_items": [], "dismiss_reason": reason})
     assert truth["wearer_eating"] is None
+    assert truth["items"] is None  # unknown, not absent
     assert truth["dismiss_reason"] == reason
 
 
 # --- aggregate ------------------------------------------------------------------------------
 
-def test_aggregate_means_f1_and_pooled_mae():
+def test_aggregate_means_f1_micro_and_pooled_mae():
     scores = [
         {
-            "wearer_correct": True, "precision": 1.0, "recall": 0.5,
+            "wearer_correct": True, "item_status": "scored", "precision": 1.0, "recall": 0.5,
             "fraction_abs_errors": [0.1, 0.3], "calorie_abs_errors": [10, 30],
-            "n_pred": 2, "n_truth": 4,
+            "n_pred": 2, "n_truth": 4, "n_matched": 2,
         },
         {
-            "wearer_correct": False, "precision": 0.5, "recall": 1.0,
+            "wearer_correct": False, "item_status": "scored", "precision": 0.5, "recall": 1.0,
             "fraction_abs_errors": [0.2], "calorie_abs_errors": [50],
-            "n_pred": 2, "n_truth": 1,
+            "n_pred": 2, "n_truth": 1, "n_matched": 1,
         },
         {
-            "wearer_correct": None, "precision": None, "recall": 0.0,
+            "wearer_correct": None, "item_status": "scored", "precision": None, "recall": 0.0,
             "fraction_abs_errors": [], "calorie_abs_errors": [],
-            "n_pred": 0, "n_truth": 1,
+            "n_pred": 0, "n_truth": 1, "n_matched": 0,
+        },
+        {  # both empty: wearer credit only
+            "wearer_correct": True, "item_status": "both_empty", "precision": None, "recall": None,
+            "fraction_abs_errors": [], "calorie_abs_errors": [],
+            "n_pred": 0, "n_truth": 0, "n_matched": 0,
+        },
+        {  # duplicate dismissal: items unknown, must not touch any item count
+            "wearer_correct": None, "item_status": "truth_items_undefined", "precision": None, "recall": None,
+            "fraction_abs_errors": [], "calorie_abs_errors": [],
+            "n_pred": None, "n_truth": None, "n_matched": None,
         },
     ]
-    agg = aggregate(scores, costs=[0.01, None, 0.02])
-    assert agg["n_episodes"] == 3
-    assert agg["n_wearer_scored"] == 2
-    assert agg["wearer_accuracy"] == pytest.approx(0.5)
+    agg = aggregate(scores, costs=[0.01, None, 0.02, None, None])
+    assert agg["n_episodes"] == 5
+    assert agg["n_wearer_scored"] == 3
+    assert agg["n_items_scored"] == 3
+    assert agg["n_items_undefined"] == 1
+    assert agg["wearer_accuracy"] == pytest.approx(2 / 3)
     assert agg["mean_precision"] == pytest.approx(0.75)
     assert agg["mean_recall"] == pytest.approx(0.5)
     assert agg["f1"] == pytest.approx(2 * 0.75 * 0.5 / 1.25)
+    assert agg["n_matched_items"] == 3
+    assert agg["n_pred_items"] == 4
+    assert agg["n_truth_items"] == 6
+    assert agg["micro_precision"] == pytest.approx(3 / 4)
+    assert agg["micro_recall"] == pytest.approx(3 / 6)
+    assert agg["micro_f1"] == pytest.approx(2 * 0.75 * 0.5 / 1.25)
     assert agg["mae_fraction"] == pytest.approx(0.2)  # pooled over 3 pairs
     assert agg["mae_calories"] == pytest.approx(30.0)
     assert agg["n_matched_pairs"] == 3
-    assert agg["n_truth_items"] == 6
-    assert agg["n_pred_items"] == 4
     assert agg["total_cost_usd"] == pytest.approx(0.03)
+
+
+def test_aggregate_predict_nothing_does_not_earn_precision():
+    # A model that outputs no items: not_eating episodes are both-empty,
+    # eating episodes are recall 0. Mean and micro precision must be
+    # undefined, never 1.0.
+    truths = [
+        truth_from_confirmation({"state": "dismissed"}, {"final_items": [], "dismiss_reason": "not_eating"}),
+        truth_from_confirmation({"state": "confirmed"}, {"final_items": [_item("toast")], "dismiss_reason": None}),
+    ]
+    scores = [score_episode(t, {"wearer_eating": False, "items": []}) for t in truths]
+    agg = aggregate(scores)
+    assert agg["mean_precision"] is None
+    assert agg["micro_precision"] is None
+    assert agg["mean_recall"] == 0.0
+    assert agg["micro_recall"] == 0.0
+    assert agg["wearer_accuracy"] == pytest.approx(0.5)
 
 
 def test_aggregate_empty():
@@ -256,13 +320,16 @@ def test_aggregate_empty():
     assert agg["mean_precision"] is None
     assert agg["f1"] is None
     assert agg["mae_fraction"] is None
+    assert agg["micro_precision"] is None
+    assert agg["micro_f1"] is None
     assert agg["total_cost_usd"] is None
 
 
 def test_aggregate_f1_none_when_both_means_zero():
-    agg = aggregate([{"wearer_correct": None, "precision": 0.0, "recall": 0.0,
-                      "fraction_abs_errors": [], "calorie_abs_errors": [], "n_pred": 1, "n_truth": 1}])
+    agg = aggregate([{"wearer_correct": None, "item_status": "scored", "precision": 0.0, "recall": 0.0,
+                      "fraction_abs_errors": [], "calorie_abs_errors": [], "n_pred": 1, "n_truth": 1, "n_matched": 0}])
     assert agg["f1"] is None
+    assert agg["micro_f1"] is None
 
 
 # --- replay_legacy ---------------------------------------------------------------------------
@@ -333,6 +400,41 @@ def test_replay_legacy_empty_and_all_none():
     assert replay_legacy([(T0, None), (T0 + timedelta(minutes=1), None)]) == []
 
 
+def test_replay_legacy_equal_timestamps_do_not_crash():
+    # photos.created_at is transaction time, so ties are common; a bare
+    # tuple sort would try to compare the detection dicts and raise.
+    detections = [
+        (T0, _detection("toast", portion=50)),
+        (T0, _detection("orange juice", portion=100)),
+        (T0, None),
+        (T0, _detection("toast", portion=50)),
+    ]
+    items = replay_legacy(detections)
+    assert sorted(i["dish_name"] for i in items) == ["orange juice", "toast"]
+
+
+def test_replay_legacy_sanitizes_garbage_detections():
+    detections = [
+        (T0, {"dish_name": None, "portion_eaten_percent": "abc", "calories": "lots"}),
+    ]
+    items = replay_legacy(detections)
+    assert len(items) == 1
+    assert items[0]["dish_name"] == "unknown"
+    assert items[0]["consumed_fraction"] == 1.0  # "abc" -> default 100
+    assert items[0]["nutrition_consumed"]["calories"] == 0
+
+
+def test_replay_legacy_sanitized_name_drives_dedup():
+    detections = [
+        (T0, {"dish_name": "  Toast ", "portion_eaten_percent": 20}),
+        (T0 + timedelta(minutes=1), {"dish_name": None, "portion_eaten_percent": 20}),
+        (T0 + timedelta(minutes=2), {"dish_name": "unknown", "portion_eaten_percent": 90}),
+    ]
+    items = replay_legacy(detections)
+    assert [i["dish_name"] for i in items] == ["Toast", "unknown"]
+    assert items[1]["consumed_fraction"] == pytest.approx(0.9)
+
+
 # --- logged prediction shaping ----------------------------------------------------------------
 
 def test_items_from_parsed_drops_evidence_and_keeps_scoring_fields():
@@ -358,21 +460,38 @@ def test_items_from_parsed_drops_evidence_and_keeps_scoring_fields():
 
 
 def test_predict_logged_missing_row_is_skipped():
-    pred = predict_logged({"id": "ep"}, None)
+    pred = predict_logged({"id": "ep"}, {"analysis_id": None}, None)
     assert pred["skipped"] is True
     assert pred["error"] == "no_logged_analysis"
     assert pred["items"] == []
+    assert pred["anchored"] is False
 
 
-def test_predict_logged_reads_wearer_and_items():
-    pred = predict_logged(
-        {"id": "ep"},
-        {"id": "an-1", "cost_usd": 0.012, "parsed": {"wearer_eating": False, "items": [{"dish_name": "x"}]}},
-    )
+def test_predict_logged_reads_wearer_and_items_and_marks_anchored():
+    row = {"id": "an-1", "cost_usd": 0.012, "parsed": {"wearer_eating": False, "items": [{"dish_name": "x"}]}}
+    pred = predict_logged({"id": "ep", "primary_analysis_id": "an-1"}, {"analysis_id": "an-1"}, [row])
     assert pred["wearer_eating"] is False
     assert pred["analysis_id"] == "an-1"
     assert pred["cost_usd"] == 0.012
+    assert pred["anchored"] is True
     assert [i["dish_name"] for i in pred["items"]] == ["x"]
+
+    shadow = predict_logged({"id": "ep", "primary_analysis_id": "other"}, {"analysis_id": "other"}, [row])
+    assert shadow["analysis_id"] == "an-1"
+    assert shadow["anchored"] is False
+
+
+def test_select_logged_row_prefers_confirmed_then_primary_then_newest():
+    newest = {"id": "persisted-rerun", "created_at": "2026-09-21"}
+    primary = {"id": "primary", "created_at": "2026-09-19"}
+    confirmed = {"id": "confirmed", "created_at": "2026-09-18"}
+    rows = [newest, primary, confirmed]  # newest first, as fetch_logged_analyses returns
+
+    assert select_logged_row(rows, "confirmed", "primary") is confirmed
+    assert select_logged_row(rows, "not-in-this-provider", "primary") is primary
+    assert select_logged_row(rows, None, None) is newest
+    assert select_logged_row(rows, "missing", "missing") is newest
+    assert select_logged_row([], "confirmed", "primary") is None
 
 
 # --- CLI plumbing (no DB) -----------------------------------------------------------------------
@@ -386,7 +505,19 @@ def test_validate_args_rejects_conflicting_modes():
         validate_args(build_parser().parse_args(["--from-logged", "--persist"]))
     with pytest.raises(SystemExit):
         validate_args(build_parser().parse_args(["--since", "yesterday"]))
+    with pytest.raises(SystemExit):
+        validate_args(build_parser().parse_args(["--baseline", "legacy", "--provider", "gemini"]))
+    validate_args(build_parser().parse_args(["--baseline", "legacy"]))
     validate_args(build_parser().parse_args(["--from-logged", "--since", "2026-09-01T00:00:00Z"]))
+
+
+def test_validate_args_warns_when_rerun_prompt_version_differs(capsys):
+    from scripts.eval_episodes import build_parser, validate_args
+
+    validate_args(build_parser().parse_args(["--prompt-version", "ep-v0"]))
+    assert "ep-v0" in capsys.readouterr().err
+    validate_args(build_parser().parse_args(["--from-logged", "--prompt-version", "ep-v0"]))
+    assert capsys.readouterr().err == ""
 
 
 def test_render_table_has_rows_aggregate_and_anchoring_note():
@@ -396,15 +527,21 @@ def test_render_table_has_rows_aggregate_and_anchoring_note():
     pred = {"wearer_eating": True, "items": [_item("Toast", fraction=0.5, calories=150)], "error": None}
     metrics = score_episode(truth, pred)
     matches = metrics.pop("matches")
+    undefined = score_episode(
+        truth_from_confirmation({"state": "dismissed"}, {"final_items": [], "dismiss_reason": "duplicate"}),
+        {"wearer_eating": True, "items": [_item("x")]},
+    )
+    undefined.pop("matches")
+    agg = aggregate([{**metrics, "matches": matches}, undefined])
     report = {
         "config": {"mode": "logged", "provider": "openai", "prompt_version": "ep-v1", "anchored": True},
-        "aggregate": {**aggregate([{**metrics, "matches": matches}]), "n_skipped": 1},
+        "aggregate": {**agg, "n_skipped": 1, "n_anchored": 1},
         "episodes": [
             {
                 "episode_id": "abcdef12-0000-0000-0000-000000000000",
                 "opened_at": "2026-09-19T12:00:00+00:00",
                 "truth": {"wearer_eating": True, "items": []},
-                "pred": {"wearer_eating": True, "items": []},
+                "pred": {"wearer_eating": True, "items": [], "anchored": True},
                 "matches": matches,
                 "metrics": metrics,
             },
@@ -412,18 +549,32 @@ def test_render_table_has_rows_aggregate_and_anchoring_note():
                 "episode_id": "deadbeef-0000-0000-0000-000000000000",
                 "opened_at": "2026-09-18T12:00:00+00:00",
                 "truth": {"wearer_eating": False, "items": []},
-                "pred": {"wearer_eating": None, "items": [], "error": "no_logged_analysis"},
+                "pred": {"wearer_eating": None, "items": [], "error": "no_logged_analysis", "anchored": False},
                 "matches": [],
                 "metrics": None,
+            },
+            {
+                "episode_id": "cafe0000-0000-0000-0000-000000000000",
+                "opened_at": "2026-09-17T12:00:00+00:00",
+                "truth": {"wearer_eating": None, "items": None, "dismiss_reason": "duplicate"},
+                "pred": {"wearer_eating": True, "items": [{"dish_name": "x"}], "anchored": False},
+                "matches": [],
+                "metrics": undefined,
             },
         ],
     }
     text = render_table(report)
-    assert "NOTE: these are the primary provider's logged predictions" in text
-    assert "abcdef12" in text and "2026-09-19" in text
-    assert "deadbeef" in text and "skipped" in text and "no_logged_analysis" in text
+    assert "NOTE: 1 episode(s) marked A" in text
+    rows = {line[:8]: line for line in text.splitlines()}
+    assert rows["abcdef12"].split()[:5] == ["abcdef12", "2026-09-19", "Y", "Y", "A"]
+    assert rows["deadbeef"].split()[:4] == ["deadbeef", "2026-09-18", "N", "-"]
+    assert "skipped" in rows["deadbeef"] and "no_logged_analysis" in rows["deadbeef"]
+    assert rows["cafe0000"].split()[:4] == ["cafe0000", "2026-09-17", "-", "Y"]
+    assert "1/-" in rows["cafe0000"] and "truth_items_undefined" in rows["cafe0000"]
     assert "ALL" in text and "wearer accuracy 100%" in text
+    assert "micro P 1.00 R 1.00 F1 1.00 (1 matched / 1 pred / 1 truth items)" in text
     assert "MAE kcal 50" in text
+    assert "truth-undefined 1" in text
 
 
 # --- run() in logged mode against a fake client ------------------------------------------------
@@ -482,6 +633,7 @@ def test_run_from_logged_end_to_end(tmp_path):
     sb = _FakeSupabase({
         "episode_confirmations": [
             {"episode_id": ep_confirmed, "user_id": "u", "confirmed_at": "2026-09-19T13:00:00+00:00",
+             "analysis_id": "seen",
              "final_items": [_item("iced latte", 0.8, 120), _item("banana", 1.0, 105, source="user")],
              "dismiss_reason": None},
             {"episode_id": ep_not_eating, "user_id": "u", "confirmed_at": "2026-09-19T12:00:00+00:00",
@@ -490,19 +642,21 @@ def test_run_from_logged_end_to_end(tmp_path):
              "final_items": [], "dismiss_reason": "duplicate"},
         ],
         "eating_episodes": [
-            {"id": ep_confirmed, "state": "confirmed", "opened_at": "2026-09-19T12:30:00+00:00", "frame_count": 5},
+            {"id": ep_confirmed, "state": "confirmed", "opened_at": "2026-09-19T12:30:00+00:00", "frame_count": 5,
+             "primary_analysis_id": "seen"},
             {"id": ep_not_eating, "state": "dismissed", "opened_at": "2026-09-19T11:30:00+00:00", "frame_count": 4},
             {"id": ep_dup, "state": "dismissed", "opened_at": "2026-09-19T10:30:00+00:00", "frame_count": 4},
         ],
         "episode_analyses": [
-            # older row first: the newest parsed row must win
-            {"id": "old", "episode_id": ep_confirmed, "provider": "gemini", "prompt_version": "ep-v1",
-             "created_at": "2026-09-19T12:40:00+00:00", "parsed": {"wearer_eating": False, "items": []}},
-            {"id": "new", "episode_id": ep_confirmed, "provider": "gemini", "prompt_version": "ep-v1",
+            # the row the wearer confirmed from, then a newer --persist rerun
+            # that must NOT displace it
+            {"id": "seen", "episode_id": ep_confirmed, "provider": "gemini", "prompt_version": "ep-v1",
              "created_at": "2026-09-19T12:41:00+00:00", "cost_usd": 0.02,
              "parsed": {"wearer_eating": True, "items": [
                  {"dish_name": "Iced Latte", "consumed_fraction": 0.6,
                   "consumed_evidence": "SECRET-EVIDENCE", "nutrition_consumed": {"calories": 100}}]}},
+            {"id": "persisted-later", "episode_id": ep_confirmed, "provider": "gemini", "prompt_version": "ep-v1",
+             "created_at": "2026-09-20T09:00:00+00:00", "parsed": {"wearer_eating": False, "items": []}},
             {"id": "err", "episode_id": ep_not_eating, "provider": "gemini", "prompt_version": "ep-v1",
              "created_at": "2026-09-19T12:00:00+00:00", "parsed": None, "error": "ProviderTimeout"},
             {"id": "wrong-provider", "episode_id": ep_dup, "provider": "openai", "prompt_version": "ep-v1",
@@ -510,24 +664,25 @@ def test_run_from_logged_end_to_end(tmp_path):
         ],
     })
     args = build_parser().parse_args(["--from-logged", "--provider", "gemini"])
-    # The rows above are pre-sorted newest-first as PostgREST would return them
-    # for order(created_at, desc=True); reverse the analyses to mimic that.
-    sb.tables["episode_analyses"].reverse()
 
     report = run(sb, args)
 
     assert report["config"]["mode"] == "logged"
-    assert report["config"]["anchored"] is False  # gemini is the shadow
+    assert report["config"]["anchored"] is True  # per-episode, not per-provider
     by_id = {e["episode_id"]: e for e in report["episodes"]}
-    assert by_id[ep_confirmed]["pred"]["analysis_id"] == "new"
+    assert by_id[ep_confirmed]["pred"]["analysis_id"] == "seen"
+    assert by_id[ep_confirmed]["pred"]["anchored"] is True
     assert by_id[ep_confirmed]["metrics"]["recall"] == pytest.approx(0.5)
     assert by_id[ep_confirmed]["metrics"]["precision"] == 1.0
     assert by_id[ep_not_eating]["metrics"] is None
     assert by_id[ep_not_eating]["pred"]["error"] == "no_logged_analysis"
+    assert by_id[ep_not_eating]["pred"]["anchored"] is False
     assert by_id[ep_dup]["metrics"] is None
+    assert by_id[ep_dup]["truth"]["items"] is None
     agg = report["aggregate"]
-    assert agg["n_episodes"] == 1 and agg["n_skipped"] == 2
+    assert agg["n_episodes"] == 1 and agg["n_skipped"] == 2 and agg["n_anchored"] == 1
     assert agg["wearer_accuracy"] == 1.0
+    assert agg["micro_precision"] == 1.0 and agg["micro_recall"] == 0.5
     assert agg["total_cost_usd"] is None  # rerun only
 
     import json
