@@ -35,7 +35,7 @@ from app.models.schemas import (
     EpisodeListResponse,
     EpisodeSummary,
 )
-from app.services.episode_analysis import derive_consumed
+from app.services.episode_analysis import derive_consumed, snap_fraction
 from app.services.episodes import (
     ANALYSES_TABLE,
     EPISODES_TABLE,
@@ -367,9 +367,12 @@ def _build_final_items(body: EpisodeConfirmRequest, model_items: list[dict]) -> 
     """Turn the request into (final_items, removed_item_indexes, adjusted).
 
     Model items the request does not mention are kept as the model saw them
-    (confirming an untouched cart is the common case). Removal, any override
-    that differs from the model's value, and any added item mark the
-    confirmation `adjusted`."""
+    (confirming an untouched cart is the common case). Removal, a renamed
+    item, a fraction that differs from the cart's pre-selected step
+    (snap_fraction of the model's value — the UI can only submit those
+    steps, so the snap itself is not a wearer decision) and any added item
+    mark the confirmation `adjusted`. `model_consumed_fraction` is stored
+    unsnapped so the eval can measure the raw model against the wearer."""
     decisions: dict[int, object] = {}
     for item in body.items:
         if item.index >= len(model_items):
@@ -398,7 +401,10 @@ def _build_final_items(body: EpisodeConfirmRequest, model_items: list[dict]) -> 
                 fraction = float(decision.consumed_fraction)
             if decision.dish_name is not None:
                 dish_name = decision.dish_name.strip() or model_dish
-        if fraction != model_fraction or dish_name != model_dish:
+        # Echoing the model's raw fraction or the cart's snapped step is
+        # acceptance; anything else is a wearer override.
+        fraction_overridden = fraction != model_fraction and fraction != snap_fraction(model_fraction)
+        if fraction_overridden or dish_name != model_dish:
             adjusted = True
 
         final_items.append({
@@ -527,6 +533,10 @@ def confirm_episode(
     model_items = _parsed_items(analysis)
 
     final_items, removed, adjusted = _build_final_items(body, model_items)
+    if not final_items:
+        # Nothing eaten is a dismissal, not a confirmation: a confirmed
+        # episode with an empty cart would be truth "wearer ate, no items".
+        raise AppException(422, "Nothing to confirm — dismiss instead")
 
     confirmation_id = _insert_confirmation(sb, {
         "episode_id": eid,
@@ -542,19 +552,18 @@ def confirm_episode(
     # episode in `analyzed` with a confirmation row already present.
     meal_id: str | None = None
     try:
-        if final_items:
-            opened_at = episode.get("opened_at")
-            meal = sb.table(MEALS_TABLE).insert({
-                "user_id": user["id"],
-                "state": MealState.CLOSED,
-                "source": episode.get("source") or MealSource.NECKLACE,
-                "started_at": opened_at,
-                "closed_at": episode.get("closed_at") or episode.get("last_food_at") or opened_at,
-            }).execute()
-            meal_id = str(meal.data[0]["id"])
-            for final in final_items:
-                _insert_meal_item(meal_id, _meal_item_payload(final, model_items))
-            _recalculate_meal_totals(meal_id)
+        opened_at = episode.get("opened_at")
+        meal = sb.table(MEALS_TABLE).insert({
+            "user_id": user["id"],
+            "state": MealState.CLOSED,
+            "source": episode.get("source") or MealSource.NECKLACE,
+            "started_at": opened_at,
+            "closed_at": episode.get("closed_at") or episode.get("last_food_at") or opened_at,
+        }).execute()
+        meal_id = str(meal.data[0]["id"])
+        for final in final_items:
+            _insert_meal_item(meal_id, _meal_item_payload(final, model_items))
+        _recalculate_meal_totals(meal_id)
 
         res = (
             sb.table(EPISODES_TABLE)

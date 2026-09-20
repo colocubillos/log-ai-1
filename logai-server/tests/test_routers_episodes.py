@@ -631,24 +631,95 @@ def test_confirm_with_added_items_writes_user_sourced_manual_items(sb):
     assert added["is_liquid"] is False
 
 
-def test_confirm_all_removed_writes_no_meal(sb):
+def test_confirm_all_removed_and_nothing_added_is_422_dismiss_instead(sb):
+    # "I ate nothing" is a dismissal, not a confirmation with an empty cart
+    # (which would become truth "wearer ate, zero items" in the eval).
     _wire_confirm(sb, _episode())
     body = {"items": [{"index": 0, "keep": False}, {"index": 1, "keep": False}]}
 
     with patch("app.routers.episodes.refresh_daily") as refresh:
         response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
 
-    assert response.status_code == 200, response.text
-    assert response.json() == {"status": "confirmed", "meal_id": None, "kept": 0}
-    confirmation = sb.one("episode_confirmations", "insert").payload
-    assert confirmation["final_items"] == []
-    assert confirmation["removed_item_indexes"] == [0, 1]
-    assert confirmation["adjusted"] is True
+    assert response.status_code == 422, response.text
+    assert response.json() == {"error": "Nothing to confirm — dismiss instead"}
+    assert sb.of("episode_confirmations", "insert") == []
     assert sb.of("meals", "insert") == []
     assert sb.of("meal_items", "insert") == []
-    assert sb.of("photos", "update") == []
-    assert sb.one("eating_episodes", "update").payload == {"state": "confirmed", "meal_id": None}
-    refresh.assert_called_once()
+    assert sb.of("eating_episodes", "update") == []
+    refresh.assert_not_called()
+
+
+def test_confirm_empty_cart_with_no_added_items_is_422(sb):
+    _wire_confirm(sb, _episode(), analysis=_analysis(parsed={**PARSED, "items": []}))
+    response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json={"items": []}, headers=_auth())
+    assert response.status_code == 422
+    assert response.json() == {"error": "Nothing to confirm — dismiss instead"}
+    assert sb.of("episode_confirmations", "insert") == []
+
+
+def test_confirm_all_removed_but_one_added_still_confirms(sb):
+    _wire_confirm(sb, _episode())
+    body = {
+        "items": [{"index": 0, "keep": False}, {"index": 1, "keep": False}],
+        "added_items": [{"dish_name": "Apple", "consumed_fraction": 1.0, "calories": 95}],
+    }
+
+    with patch("app.routers.episodes.refresh_daily"):
+        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "confirmed", "meal_id": MEAL_ID, "kept": 1}
+    confirmation = sb.one("episode_confirmations", "insert").payload
+    assert confirmation["removed_item_indexes"] == [0, 1]
+    assert [f["source"] for f in confirmation["final_items"]] == ["user"]
+    assert [q.payload["dish_name"] for q in sb.of("meal_items", "insert")] == ["Apple"]
+
+
+def test_confirm_fraction_equal_to_snapped_model_value_is_not_adjusted(sb):
+    # The cart pre-selects the nearest step to the model's fraction; the
+    # wearer submitting that step is acceptance, not a correction.
+    item = _item("Chicken burrito", 0.62, FULL_A)
+    _wire_confirm(sb, _episode(), analysis=_analysis(parsed={**PARSED, "items": [item]}))
+    body = {"items": [{"index": 0, "keep": True, "consumed_fraction": 0.5}]}
+
+    with patch("app.routers.episodes.refresh_daily"):
+        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+
+    assert response.status_code == 200, response.text
+    confirmation = sb.one("episode_confirmations", "insert").payload
+    assert confirmation["adjusted"] is False
+    final = confirmation["final_items"][0]
+    assert final["consumed_fraction"] == 0.5
+    assert final["model_consumed_fraction"] == 0.62          # stored unsnapped
+    assert final["nutrition_consumed"] == derive_consumed(FULL_A, 0.5)  # nutrition follows the confirmed fraction
+
+
+def test_confirm_fraction_off_the_snapped_step_is_adjusted(sb):
+    item = _item("Chicken burrito", 0.62, FULL_A)
+    _wire_confirm(sb, _episode(), analysis=_analysis(parsed={**PARSED, "items": [item]}))
+    body = {"items": [{"index": 0, "keep": True, "consumed_fraction": 0.75}]}
+
+    with patch("app.routers.episodes.refresh_daily"):
+        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+
+    assert response.status_code == 200, response.text
+    confirmation = sb.one("episode_confirmations", "insert").payload
+    assert confirmation["adjusted"] is True
+    assert confirmation["final_items"][0]["model_consumed_fraction"] == 0.62
+
+
+def test_confirm_untouched_cart_with_unsnapped_model_fraction_is_not_adjusted(sb):
+    # No override at all: the model's raw fraction is kept and nothing is adjusted.
+    item = _item("Chicken burrito", 0.62, FULL_A)
+    _wire_confirm(sb, _episode(), analysis=_analysis(parsed={**PARSED, "items": [item]}))
+
+    with patch("app.routers.episodes.refresh_daily"):
+        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json={"items": []}, headers=_auth())
+
+    assert response.status_code == 200, response.text
+    confirmation = sb.one("episode_confirmations", "insert").payload
+    assert confirmation["adjusted"] is False
+    assert confirmation["final_items"][0]["consumed_fraction"] == 0.62
 
 
 def test_confirm_409_when_not_analyzed(sb):
