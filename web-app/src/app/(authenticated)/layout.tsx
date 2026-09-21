@@ -16,6 +16,7 @@ export default async function AuthenticatedLayout({ children }: { children: Reac
         <h1 className="text-lg font-bold">Log-AI</h1>
         <div className="flex gap-6 text-sm text-gray-400">
           <Link href="/episodes" className="hover:text-white">Episodes</Link>
+          <Link href="/capture" className="hover:text-white">Capture</Link>
           <Link href="/dashboard" className="hover:text-white">Dashboard</Link>
           <Link href="/meals" className="hover:text-white">Meals</Link>
           <Link href="/history" className="hover:text-white">History</Link>

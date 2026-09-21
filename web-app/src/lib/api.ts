@@ -6,6 +6,25 @@ import type {
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
 
+// Mirrors the `pipeline` form field of POST /api/v1/uploads (logai-server
+// app/routers/uploads.py): `legacy` is the one-photo-one-meal path, `episode`
+// pushes the frame through the eating-episode state machine like a necklace.
+export type UploadPipeline = "legacy" | "episode";
+
+export interface UploadResponse {
+  status: string;
+  photo_id: string;
+  pipeline: UploadPipeline;
+}
+
+async function parseResponse<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    const body: { error?: string } = await res.json().catch(() => ({}));
+    throw new Error(body.error || `Request failed (${res.status})`);
+  }
+  return res.json();
+}
+
 async function request<T>(path: string, token: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(`${API_URL}${path}`, {
     ...options,
@@ -15,11 +34,7 @@ async function request<T>(path: string, token: string, options: RequestInit = {}
       ...options.headers,
     },
   });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.error || `Request failed (${res.status})`);
-  }
-  return res.json();
+  return parseResponse<T>(res);
 }
 
 export const api = {
@@ -54,4 +69,18 @@ export const api = {
     request<{ status: string; frame_count: number }>(`/api/v1/episodes/${id}/close`, token, {
       method: "POST",
     }),
+  // Multipart upload of one camera frame. Content-Type is left to fetch so the
+  // multipart boundary is set correctly; `photo` and `pipeline` are the exact
+  // field names the backend reads.
+  uploadFrame: async (token: string, blob: Blob, pipeline: UploadPipeline): Promise<UploadResponse> => {
+    const form = new FormData();
+    form.append("photo", blob, "frame.jpg");
+    form.append("pipeline", pipeline);
+    const res = await fetch(`${API_URL}/api/v1/uploads`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    });
+    return parseResponse<UploadResponse>(res);
+  },
 };
