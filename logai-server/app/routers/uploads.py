@@ -1,8 +1,9 @@
 import logging
 import uuid
 from datetime import datetime, timezone
+from typing import Literal
 
-from fastapi import APIRouter, Depends, File, UploadFile, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
 from PIL import UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
 
@@ -21,22 +22,38 @@ router = APIRouter(prefix="/api/v1/uploads", tags=["uploads"])
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
+Pipeline = Literal["legacy", "episode"]
 
-def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str):
+UPLOAD_DESCRIPTION = (
+    "Upload one photo. Device-key callers (necklace hardware) always go through "
+    "the eating-episode pipeline. JWT callers default to the legacy one-photo-one-meal "
+    "path; send the multipart form field `pipeline=episode` to push the frame through "
+    "the episode pipeline instead (source `phone`), exactly as a necklace frame would be. "
+    "`pipeline` is a form field on the multipart body, not a query parameter; device-key "
+    "callers ignore it. Allowed values: `legacy` (default) | `episode`; anything else is a 422. "
+    "The response echoes the pipeline that was actually used."
+)
+
+
+def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str, use_episodes: bool):
     """Background task.
 
-    Necklace frames are not analyzed individually: a cheap food gate decides
-    whether the frame joins the wearer's open eating episode, and the episode
-    is analyzed as a whole once it closes (services.episodes). Phone/web
-    one-shot uploads keep the legacy per-photo analyze -> meal path."""
+    Episode frames (necklace hardware, or a signed-in caller that opted in with
+    `pipeline=episode`) are not analyzed individually: a cheap food gate decides
+    whether the frame joins the wearer's open eating episode, and the episode is
+    analyzed as a whole once it closes (services.episodes). Legacy one-shot
+    uploads keep the per-photo analyze -> meal path. `use_episodes` is decided
+    by the caller (upload_photo); `source` is only recorded on the rows."""
     closed_episode_id = None
     try:
         sb = get_supabase_client()
         sb.table("photos").update({"status": PhotoStatus.ANALYZING}).eq("id", photo_id).execute()
 
-        if source == "necklace":
+        if use_episodes:
             food_positive = check_food_present(compressed)
-            outcome = handle_frame(user_id, photo_id, datetime.now(timezone.utc), food_positive)
+            outcome = handle_frame(
+                user_id, photo_id, datetime.now(timezone.utc), food_positive, source=source
+            )
             sb.table("photos").update({"status": PhotoStatus.COMPLETE}).eq("id", photo_id).execute()
             closed_episode_id = outcome.closed_episode_id
             logger.info("Photo %s: %s episode %s", photo_id, outcome.action, outcome.episode_id)
@@ -61,7 +78,7 @@ def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str):
             logger.error("Photo %s: could not mark FAILED: %s", photo_id, type(e).__name__)
         return
 
-    if source == "necklace":
+    if use_episodes:
         # The frame is already COMPLETE; an episode that this frame closed is
         # finalized separately so a finalize failure never marks the photo
         # FAILED (the close-stale cron retries it).
@@ -107,10 +124,15 @@ def _insert_photo_row(
     }).execute()
 
 
-@router.post("")
+@router.post("", description=UPLOAD_DESCRIPTION)
 async def upload_photo(
     background_tasks: BackgroundTasks,
     photo: UploadFile = File(...),
+    pipeline: Pipeline = Form(
+        "legacy",
+        description="`legacy` (default) or `episode`. Only honoured for JWT callers; "
+        "device-key uploads always use the episode pipeline.",
+    ),
     user: dict = Depends(resolve_upload_auth),
 ):
     image_bytes = await photo.read()
@@ -146,7 +168,16 @@ async def upload_photo(
     # meals.source has a DB check constraint of necklace|phone|manual|web, so a
     # raw "jwt" or "device_key" value must never be passed through as-is.
     source = "necklace" if user.get("source") == "device_key" else "phone"
+    # Necklace frames always join an eating episode; a signed-in caller can opt
+    # in with pipeline=episode (the /capture page does) to exercise the same path
+    # from a phone camera. eating_episodes.source and meals.source both accept
+    # "phone", so the source stays truthful either way.
+    use_episodes = source == "necklace" or pipeline == "episode"
 
-    background_tasks.add_task(_process_photo, photo_id, user["id"], compressed, source)
+    background_tasks.add_task(_process_photo, photo_id, user["id"], compressed, source, use_episodes)
 
-    return {"status": "accepted", "photo_id": photo_id}
+    return {
+        "status": "accepted",
+        "photo_id": photo_id,
+        "pipeline": "episode" if use_episodes else "legacy",
+    }

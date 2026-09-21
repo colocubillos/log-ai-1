@@ -32,7 +32,7 @@ def test_process_photo_stays_complete_when_nutrition_refresh_fails():
          patch("app.routers.uploads.analyze_food", return_value=_VALID_ANALYSIS), \
          patch("app.routers.uploads.find_or_create_meal", return_value=("meal-1", "created")), \
          patch("app.routers.uploads.refresh_daily", side_effect=RuntimeError("db down")):
-        _process_photo("photo-1", "user-1", b"fake-compressed-bytes", "phone")
+        _process_photo("photo-1", "user-1", b"fake-compressed-bytes", "phone", use_episodes=False)
 
     update_calls = mock_sb.table.return_value.update.call_args_list
     statuses = [call.args[0]["status"] for call in update_calls]
@@ -58,13 +58,41 @@ def test_phone_upload_keeps_legacy_analyze_path_and_never_touches_food_gate():
          patch("app.routers.uploads.finalize_episode") as finalize, \
          patch("app.routers.uploads.find_or_create_meal", return_value=("meal-1", "created")), \
          patch("app.routers.uploads.refresh_daily") as refresh:
-        _process_photo("photo-1", "user-1", b"fake-compressed-bytes", "phone")
+        _process_photo("photo-1", "user-1", b"fake-compressed-bytes", "phone", use_episodes=False)
 
     analyze.assert_called_once_with(b"fake-compressed-bytes")
     gate.assert_not_called()
     handle.assert_not_called()
     finalize.assert_not_called()
     refresh.assert_called_once()
+
+
+def test_phone_frame_with_episode_opt_in_uses_food_gate_and_records_phone_source():
+    """A signed-in caller that sent pipeline=episode is routed like a necklace
+    frame, but the episode keeps the truthful `phone` source."""
+    mock_sb = MagicMock()
+
+    with patch("app.routers.uploads.get_supabase_client", return_value=mock_sb), \
+         patch("app.routers.uploads.check_food_present", return_value=True) as gate, \
+         patch("app.routers.uploads.handle_frame", return_value=FrameOutcome("opened", "ep-1", None)) as handle, \
+         patch("app.routers.uploads.finalize_episode") as finalize, \
+         patch("app.routers.uploads.analyze_food") as analyze, \
+         patch("app.routers.uploads.find_or_create_meal") as meal, \
+         patch("app.routers.uploads.refresh_daily") as refresh:
+        _process_photo("photo-9", "user-1", b"phone-frame", "phone", use_episodes=True)
+
+    gate.assert_called_once_with(b"phone-frame")
+    handle.assert_called_once()
+    assert handle.call_args.args[:2] == ("user-1", "photo-9")
+    assert handle.call_args.args[3] is True
+    assert handle.call_args.kwargs == {"source": "phone"}
+    analyze.assert_not_called()
+    meal.assert_not_called()
+    refresh.assert_not_called()
+    finalize.assert_not_called()
+
+    statuses = [call.args[0]["status"] for call in mock_sb.table.return_value.update.call_args_list]
+    assert statuses == ["analyzing", "complete"]
 
 
 # --- necklace frames go through the episode state machine -------------------------
@@ -95,7 +123,7 @@ def _necklace_run(gate_result, outcome, finalize_side_effect=None):
          patch("app.routers.uploads.analyze_food") as analyze, \
          patch("app.routers.uploads.find_or_create_meal") as meal, \
          patch("app.routers.uploads.refresh_daily") as refresh:
-        _process_photo("photo-7", "user-1", b"frame-bytes", "necklace")
+        _process_photo("photo-7", "user-1", b"frame-bytes", "necklace", use_episodes=True)
         mocks.update(gate=gate, handle=handle, finalize=finalize, analyze=analyze, meal=meal, refresh=refresh)
     return events, mocks
 
@@ -113,6 +141,7 @@ def test_necklace_frame_uses_food_gate_and_handle_frame_never_analyze_food():
     assert args[1] == "photo-7"
     assert isinstance(args[2], datetime) and args[2].tzinfo is timezone.utc
     assert args[3] is True
+    assert m["handle"].call_args.kwargs == {"source": "necklace"}
 
     assert events == [("status", "analyzing"), ("status", "complete")]
     m["finalize"].assert_not_called()
@@ -156,7 +185,7 @@ def test_necklace_frame_marks_failed_when_handle_frame_raises():
          patch("app.routers.uploads.check_food_present", return_value=True), \
          patch("app.routers.uploads.handle_frame", side_effect=RuntimeError("db down")), \
          patch("app.routers.uploads.finalize_episode") as finalize:
-        _process_photo("photo-7", "user-1", b"frame-bytes", "necklace")
+        _process_photo("photo-7", "user-1", b"frame-bytes", "necklace", use_episodes=True)
 
     assert events == ["analyzing", "failed"]
     finalize.assert_not_called()
