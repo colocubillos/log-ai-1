@@ -3,6 +3,14 @@ import type {
   EpisodeDetail,
   EpisodeListResponse,
 } from "@/lib/types/episodes";
+import type {
+  ManualMealRequest,
+  MealItemInput,
+  MealListResponse,
+  NutritionDailyResponse,
+  NutritionScoreResponse,
+  Profile,
+} from "@/lib/types/meals";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
 
@@ -38,18 +46,29 @@ async function request<T>(path: string, token: string, options: RequestInit = {}
 }
 
 export const api = {
-  getToday: (token: string) => request<unknown>("/api/v1/meals/today", token),
-  getMeals: (token: string) => request<unknown>("/api/v1/meals", token),
-  addMeal: (token: string, data: Record<string, unknown>) =>
-    request<unknown>("/api/v1/meals", token, { method: "POST", body: JSON.stringify(data) }),
+  // Meals of one local day (YYYY-MM-DD in the browser's time zone), or the
+  // newest 100 when `date` is omitted.
+  getMeals: (token: string, date?: string, tz?: string) =>
+    request<MealListResponse>(
+      date ? `/api/v1/meals?date=${date}&tz=${encodeURIComponent(tz || "UTC")}` : "/api/v1/meals",
+      token
+    ),
+  addMeal: (token: string, data: ManualMealRequest) =>
+    request<{ status: string; meal_id: string }>("/api/v1/meals", token, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  replaceMealItems: (token: string, mealId: string, items: MealItemInput[]) =>
+    request<{ status: string; meal_id: string; items: number }>(`/api/v1/meals/${mealId}/items`, token, {
+      method: "PUT",
+      body: JSON.stringify({ items }),
+    }),
   deleteMeal: (token: string, mealId: string) =>
-    request<unknown>(`/api/v1/meals/${mealId}`, token, { method: "DELETE" }),
-  getProfile: (token: string) => request<unknown>("/api/v1/profiles/me", token),
-  updateProfile: (token: string, data: Record<string, unknown>) =>
-    request<unknown>("/api/v1/profiles/me", token, { method: "PATCH", body: JSON.stringify(data) }),
-  getNutritionScore: (token: string) => request<unknown>("/api/v1/nutrition/score", token),
+    request<{ status: string }>(`/api/v1/meals/${mealId}`, token, { method: "DELETE" }),
+  getProfile: (token: string) => request<Profile>("/api/v1/profiles/me", token),
+  getNutritionScore: (token: string) => request<NutritionScoreResponse>("/api/v1/nutrition/score", token),
   getNutritionDaily: (token: string, days?: number) =>
-    request<unknown>(`/api/v1/nutrition/daily?days=${days || 7}`, token),
+    request<NutritionDailyResponse>(`/api/v1/nutrition/daily?days=${days || 7}`, token),
   getEpisodes: (token: string, state: string = "analyzed", limit: number = 20) =>
     request<EpisodeListResponse>(`/api/v1/episodes?state=${state}&limit=${limit}`, token),
   getEpisode: (token: string, id: string) =>
