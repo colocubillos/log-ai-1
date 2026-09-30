@@ -3,7 +3,8 @@ Ported from server.py:309-341, redesigned for Supabase."""
 import logging
 from datetime import datetime, timezone, timedelta
 from app.core.supabase import get_supabase_client
-from app.models.enums import MealState
+from app.models.enums import EpisodeState, MealSource, MealState
+from app.services.nutrition import refresh_daily
 
 logger = logging.getLogger(__name__)
 
@@ -170,9 +171,10 @@ def find_or_create_meal(user_id: str, dish_name: str, source: str, analysis: dic
     return meal_id, "created"
 
 
-def _insert_meal_item(meal_id: str, analysis: dict):
+def _insert_meal_item(meal_id: str, analysis: dict) -> str | None:
+    """Insert one item; returns its id when the insert echoed the row."""
     sb = get_supabase_client()
-    sb.table("meal_items").insert({
+    res = sb.table("meal_items").insert({
         "meal_id": meal_id,
         "dish_name": analysis.get("dish_name") or DEFAULT_DISH_NAME,
         "brand": analysis.get("brand"),
@@ -190,6 +192,8 @@ def _insert_meal_item(meal_id: str, analysis: dict):
         "confidence": (analysis.get("confidence_percent", 0) or 0) / 100.0,
         "detection_method": analysis.get("detection_method", "visual_estimate"),
     }).execute()
+    rows = res.data if res is not None else None
+    return str(rows[0]["id"]) if rows and rows[0].get("id") is not None else None
 
 
 def _recalculate_meal_totals(meal_id: str):
@@ -202,3 +206,128 @@ def _recalculate_meal_totals(meal_id: str):
         "total_fat_g": sum(i.get("fat_g", 0) or 0 for i in items.data),
     }
     sb.table("meals").update(totals).eq("id", meal_id).execute()
+
+
+# --- episode meals (auto-log + review/edit) --------------------------------------
+
+# An episode can own a meal only while it is analyzed (auto-logged) or
+# confirmed (reviewed); a dismissed episode never gets one.
+LOGGABLE_EPISODE_STATES = (EpisodeState.ANALYZED, EpisodeState.CONFIRMED)
+
+
+def episode_item_payload(item: dict) -> dict:
+    """One sanitized analysis cart item -> the dict _insert_meal_item expects,
+    at the item's own consumed fraction and nutrition_consumed."""
+    consumed = item.get("nutrition_consumed") or {}
+    return {
+        "dish_name": item.get("dish_name") or DEFAULT_DISH_NAME,
+        "brand": item.get("brand"),
+        "portion_eaten_percent": int(round(float(item.get("consumed_fraction") or 0.0) * 100)),
+        **{field: int(consumed.get(field, 0) or 0) for field in NUTRITION_FIELDS},
+        "detection_method": str(item.get("detection_method") or "visual_estimate"),
+        "portion_size": str(item.get("portion_size_start") or ""),
+        "is_liquid": bool(item.get("is_liquid", False)),
+        "confidence_percent": int(round(float(item.get("consumed_confidence") or 0.0) * 100)),
+    }
+
+
+def soft_delete_meal(meal_id: str) -> None:
+    sb = get_supabase_client()
+    sb.table("meals").update({"deleted_at": datetime.now(timezone.utc).isoformat()}).eq("id", meal_id).execute()
+
+
+def replace_meal_items(meal_id: str, items: list[dict]) -> None:
+    """Swap a meal's items for `items` and recompute its totals.
+
+    The new rows go in before the old ones are removed, so a failure while
+    inserting deletes only what this call added and the meal keeps its
+    previous items; the error is re-raised."""
+    sb = get_supabase_client()
+    old = sb.table("meal_items").select("id").eq("meal_id", meal_id).execute()
+    old_ids = [str(row["id"]) for row in (old.data or [])] if old is not None else []
+    new_ids: list[str | None] = []
+    try:
+        for item in items:
+            new_ids.append(_insert_meal_item(meal_id, item))
+    except Exception as e:
+        added = [i for i in new_ids if i]
+        logger.warning("Meal %s: item insert failed (%s); removing %d new item(s)", meal_id, type(e).__name__, len(added))
+        if added:
+            try:
+                sb.table("meal_items").delete().in_("id", added).execute()
+            except Exception as cleanup:  # noqa: BLE001 - never mask the original error
+                logger.error("Meal %s: item rollback failed: %s", meal_id, type(cleanup).__name__)
+        raise
+    if old_ids:
+        sb.table("meal_items").delete().in_("id", old_ids).execute()
+    _recalculate_meal_totals(meal_id)
+
+
+def _utc_date(value):
+    return datetime.fromisoformat(str(value)).astimezone(timezone.utc).date()
+
+
+def refresh_daily_quietly(user_id: str, started_at) -> None:
+    """refresh_daily for the UTC day of `started_at`; the aggregate never
+    fails the write that triggered it."""
+    try:
+        refresh_daily(user_id, _utc_date(started_at))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("nutrition_daily refresh failed: %s", type(e).__name__)
+
+
+def log_episode_meal(episode: dict, items: list[dict]) -> str | None:
+    """Write an episode's meal: auto-log after finalize, and every later
+    review/edit via confirm.
+
+    If the episode already links a meal, its items are replaced (the meal id
+    never changes, so an edit can't duplicate the meal). Otherwise the meal
+    and its items are inserted and linked to the episode with a conditional
+    update (meal_id still null, state analyzed/confirmed) before the photos
+    are pointed at it. Either way that day's nutrition_daily is refreshed.
+
+    Returns the meal id, or None when the link lost a race (the episode was
+    dismissed or another request linked a meal first); the meal created
+    here is then soft-deleted, never left live. Any other failure after the
+    meal insert also soft-deletes it and re-raises."""
+    sb = get_supabase_client()
+    meal_id = episode.get("meal_id")
+    if meal_id:
+        meal_id = str(meal_id)
+        replace_meal_items(meal_id, items)
+    else:
+        opened_at = episode.get("opened_at")
+        meal = sb.table("meals").insert({
+            "user_id": episode["user_id"],
+            "state": MealState.CLOSED,
+            "source": episode.get("source") or MealSource.NECKLACE,
+            "started_at": opened_at,
+            "closed_at": episode.get("closed_at") or episode.get("last_food_at") or opened_at,
+        }).execute()
+        meal_id = str(meal.data[0]["id"])
+        try:
+            for item in items:
+                _insert_meal_item(meal_id, item)
+            _recalculate_meal_totals(meal_id)
+            linked = (
+                sb.table("eating_episodes")
+                .update({"meal_id": meal_id})
+                .eq("id", episode["id"])
+                .is_("meal_id", "null")
+                .in_("state", [str(s) for s in LOGGABLE_EPISODE_STATES])
+                .execute()
+            )
+        except Exception as e:
+            logger.warning("Episode %s: meal write failed (%s); soft-deleting it", episode["id"], type(e).__name__)
+            try:
+                soft_delete_meal(meal_id)
+            except Exception as cleanup:  # noqa: BLE001 - never mask the original error
+                logger.error("Episode %s: meal rollback failed: %s", episode["id"], type(cleanup).__name__)
+            raise
+        if not (linked.data if linked is not None else None):
+            soft_delete_meal(meal_id)
+            return None
+        sb.table("photos").update({"meal_id": meal_id}).eq("episode_id", episode["id"]).execute()
+
+    refresh_daily_quietly(episode["user_id"], episode["opened_at"])
+    return meal_id
