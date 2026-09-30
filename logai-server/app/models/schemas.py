@@ -45,6 +45,27 @@ class ManualMealRequest(BaseModel):
     source: MealSource = MealSource.MANUAL
 
 
+class MealItemInput(BaseModel):
+    """One item of a manual meal's edited item list (PUT /meals/{id}/items)."""
+    dish_name: str = Field(min_length=1, max_length=120)
+    brand: Optional[str] = Field(default=None, max_length=120)
+    calories: int = Field(default=0, ge=0)
+    protein_g: int = Field(default=0, ge=0)
+    carbs_g: int = Field(default=0, ge=0)
+    fat_g: int = Field(default=0, ge=0)
+    fiber_g: int = Field(default=0, ge=0)
+    sugar_g: int = Field(default=0, ge=0)
+    sodium_mg: int = Field(default=0, ge=0)
+    water_ml: int = Field(default=0, ge=0)
+    portion_size: str = Field(default="manual", max_length=120)
+    portion_eaten_percent: int = Field(default=100, ge=0, le=100)
+    is_liquid: bool = False
+
+
+class MealItemsReplaceRequest(BaseModel):
+    items: list[MealItemInput] = Field(min_length=1, max_length=32)
+
+
 class MealItemResponse(BaseModel):
     id: str
     dish_name: str

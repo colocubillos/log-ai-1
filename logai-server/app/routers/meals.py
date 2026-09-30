@@ -1,10 +1,14 @@
 import logging
-from datetime import datetime, timezone
-from fastapi import APIRouter, Depends
+import uuid
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from fastapi import APIRouter, Depends, Query
+from app.core.exceptions import AppException
 from app.core.security import get_current_user
 from app.core.supabase import get_supabase_client
-from app.models.schemas import ManualMealRequest
+from app.models.schemas import ManualMealRequest, MealItemsReplaceRequest
 from app.models.enums import MealState
+from app.services.meal_state import _sanitize_analysis, refresh_daily_quietly, replace_meal_items
 from app.services.nutrition import aggregate_day, refresh_daily
 
 logger = logging.getLogger(__name__)
@@ -37,19 +41,42 @@ def get_today(user: dict = Depends(get_current_user)):
     }
 
 
+def _local_day_bounds(day: date, tz: str) -> tuple[str, str]:
+    """[start, end) of `day` in time zone `tz`, as UTC ISO strings."""
+    try:
+        zone = ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        raise AppException(422, "Unknown time zone") from e
+    start = datetime.combine(day, time.min, zone)
+    end = datetime.combine(day + timedelta(days=1), time.min, zone)
+    return start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()
+
+
 @router.get("")
-def get_meals(user: dict = Depends(get_current_user)):
+def get_meals(
+    day: date | None = Query(default=None, alias="date"),
+    tz: str = Query(default="UTC", max_length=64),
+    user: dict = Depends(get_current_user),
+):
+    """Newest meals first (100 max), or one local day's with ?date=&tz=.
+    Each meal carries `episode`: the {id, state} of the eating episode that
+    logged it (drives the "Auto-logged · Review" badge), or null."""
     sb = get_supabase_client()
-    result = (
+    query = (
         sb.table("meals")
-        .select("*, meal_items(*)")
+        .select("*, meal_items(*), eating_episodes(id, state)")
         .eq("user_id", user["id"])
         .is_("deleted_at", "null")
-        .order("started_at", desc=True)
-        .limit(100)
-        .execute()
     )
-    return {"meals": result.data}
+    if day is not None:
+        start, end = _local_day_bounds(day, tz)
+        query = query.gte("started_at", start).lt("started_at", end)
+    result = query.order("started_at", desc=True).limit(100).execute()
+    meals = list(result.data or [])
+    for meal in meals:
+        episodes = meal.pop("eating_episodes", None) or []
+        meal["episode"] = episodes[0] if episodes else None
+    return {"meals": meals}
 
 
 @router.post("")
@@ -93,16 +120,45 @@ def add_meal_manual(payload: ManualMealRequest, user: dict = Depends(get_current
     return {"status": "created", "meal_id": meal_id}
 
 
+@router.put("/{meal_id}/items")
+def replace_items(meal_id: uuid.UUID, payload: MealItemsReplaceRequest, user: dict = Depends(get_current_user)):
+    """Replace a manual meal's items. An episode's meal is edited through the
+    episode's confirm instead, so the wearer's review stays the ground truth."""
+    sb = get_supabase_client()
+    mid = str(meal_id)
+    meal = (
+        sb.table("meals")
+        .select("id, started_at")
+        .eq("id", mid)
+        .eq("user_id", user["id"])
+        .is_("deleted_at", "null")
+        .limit(1)
+        .execute()
+    )
+    if not meal.data:
+        raise AppException(404, "Meal not found")
+    linked = sb.table("eating_episodes").select("id").eq("meal_id", mid).limit(1).execute()
+    if linked.data:
+        raise AppException(409, "Edit this meal from its episode")
+
+    replace_meal_items(mid, [
+        _sanitize_analysis({**item.model_dump(), "detection_method": "manual", "confidence_percent": 100})
+        for item in payload.items
+    ])
+    refresh_daily_quietly(user["id"], meal.data[0]["started_at"])
+    return {"status": "updated", "meal_id": mid, "items": len(payload.items)}
+
+
 @router.delete("/{meal_id}")
 def delete_meal(meal_id: str, user: dict = Depends(get_current_user)):
     sb = get_supabase_client()
-    sb.table("meals").update({
+    res = sb.table("meals").update({
         "deleted_at": datetime.now(timezone.utc).isoformat()
     }).eq("id", meal_id).eq("user_id", user["id"]).execute()
 
-    try:
-        refresh_daily(user["id"], datetime.now(timezone.utc).date())
-    except Exception as e:
-        logger.warning("nutrition_daily refresh failed after delete: %s", type(e).__name__)
+    # Refresh the meal's own day, not today: History can delete past meals.
+    rows = res.data if res is not None else None
+    started_at = rows[0].get("started_at") if rows else None
+    refresh_daily_quietly(user["id"], started_at or datetime.now(timezone.utc).isoformat())
 
     return {"status": "deleted"}
