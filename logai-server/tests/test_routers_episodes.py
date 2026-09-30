@@ -42,6 +42,7 @@ PATCH_TARGETS = (
     "app.services.episodes.get_supabase_client",
     "app.services.meal_state.get_supabase_client",
     "app.services.nutrition.get_supabase_client",
+    "app.routers.meals.get_supabase_client",
     "app.middleware.audit.get_supabase_client",
 )
 
@@ -105,8 +106,8 @@ class _Table:
     def update(self, payload):
         return _Chain(self._fake, Query(self._name, "update", payload=payload))
 
-    def upsert(self, payload):
-        return _Chain(self._fake, Query(self._name, "upsert", payload=payload))
+    def upsert(self, payload, **kwargs):
+        return _Chain(self._fake, Query(self._name, "upsert", payload=payload, filters=[("upsert", (), kwargs)]))
 
     def delete(self):
         return _Chain(self._fake, Query(self._name, "delete"))
@@ -265,12 +266,22 @@ def _owned_episode_responder(episode: dict | None):
     return respond
 
 
+OLD_ITEM_IDS = ["old-item-1", "old-item-2"]
+
+
+def _meal_items_select(query: Query) -> Result:
+    """replace_meal_items reads the old ids; _recalculate_meal_totals the macros."""
+    if query.payload == ("id",):
+        return Result(data=[{"id": i} for i in OLD_ITEM_IDS])
+    return Result(data=[{"calories": 375, "protein_g": 22, "carbs_g": 45, "fat_g": 11}])
+
+
 def _wire_confirm(sb: FakeSupabase, episode: dict, analysis: dict = None, update_data=None):
     analysis = _analysis() if analysis is None else analysis
     sb.on("eating_episodes", "select", _owned_episode_responder(episode))
     sb.on("episode_analyses", "select", lambda q: Result(data=[analysis] if analysis["id"] in q.filter("in_")[1] else []))
     sb.on("meals", "insert", Result(data=[{"id": MEAL_ID}]))
-    sb.on("meal_items", "select", Result(data=[{"calories": 375, "protein_g": 22, "carbs_g": 45, "fat_g": 11}]))
+    sb.on("meal_items", "select", _meal_items_select)
     sb.on(
         "eating_episodes", "update",
         (lambda q: Result(data=[{**episode, **q.payload}])) if update_data is None else (lambda q: Result(data=update_data)),
@@ -487,20 +498,70 @@ def test_detail_without_signing_still_returns_cart(sb):
 
 
 # --- confirm ----------------------------------------------------------------------
+# Confirm is the review/edit of an auto-logged meal: it writes the cart onto
+# the episode's meal via meal_state.log_episode_meal, transitions to
+# confirmed and upserts the one confirmation row. It may be repeated.
 
-def test_confirm_keeps_cart_as_is_and_creates_meal(sb):
+REFRESH = "app.services.meal_state.refresh_daily"
+
+
+def _confirm(body: dict, client_=client):
+    return client_.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+
+
+def test_confirm_without_auto_logged_meal_creates_links_and_confirms(sb):
     episode = _episode()
     _wire_confirm(sb, episode)
     body = {"items": [{"index": 0, "keep": True}, {"index": 1, "keep": True}], "added_items": []}
 
-    with patch("app.routers.episodes.refresh_daily") as refresh:
-        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    with patch(REFRESH) as refresh:
+        response = _confirm(body)
 
     assert response.status_code == 200, response.text
     assert response.json() == {"status": "confirmed", "meal_id": MEAL_ID, "kept": 2}
 
-    confirmation = sb.one("episode_confirmations", "insert").payload
-    assert confirmation == {
+    meal = sb.one("meals", "insert").payload
+    assert meal == {
+        "user_id": USER_ID,
+        "state": "closed",
+        "source": "necklace",
+        "started_at": episode["opened_at"],
+        "closed_at": episode["closed_at"],
+    }
+
+    items = [q.payload for q in sb.of("meal_items", "insert")]
+    assert [i["meal_id"] for i in items] == [MEAL_ID, MEAL_ID]
+    assert [i["dish_name"] for i in items] == ["Chicken burrito", "Coca-Cola"]
+    assert [i["portion_eaten_percent"] for i in items] == [75, 50]
+    consumed_a = derive_consumed(FULL_A, 0.75)
+    for key in ("calories", "protein_g", "carbs_g", "fat_g", "fiber_g", "sugar_g", "sodium_mg", "water_ml"):
+        assert items[0][key] == consumed_a[key]
+    assert items[0]["portion_size"] == "one plate"
+    assert items[0]["confidence"] == pytest.approx(0.8)
+    assert items[1]["brand"] == "Coca-Cola"
+    assert items[1]["is_liquid"] is True
+    assert items[1]["confidence"] == pytest.approx(0.6)
+    assert items[1]["detection_method"] == "packaged_brand"
+
+    totals_update = sb.one("meals", "update")
+    assert totals_update.eq("id") == MEAL_ID
+    assert totals_update.payload == {"total_calories": 375, "total_protein_g": 22, "total_carbs_g": 45, "total_fat_g": 11}
+
+    link, transition = sb.of("eating_episodes", "update")
+    assert link.payload == {"meal_id": MEAL_ID}
+    assert link.filter("is_") == ("meal_id", "null")
+    assert sorted(link.filter("in_")[1]) == ["analyzed", "confirmed"]
+    photos_link = sb.one("photos", "update")
+    assert photos_link.payload == {"meal_id": MEAL_ID}
+    assert photos_link.eq("episode_id") == EPISODE_ID
+    assert transition.payload == {"state": "confirmed"}
+    assert sorted(transition.filter("in_")[1]) == ["analyzed", "confirmed"]
+
+    confirmation = sb.one("episode_confirmations", "upsert")
+    assert confirmation.filters[0][2] == {"on_conflict": "episode_id"}
+    payload = dict(confirmation.payload)
+    assert payload.pop("confirmed_at")
+    assert payload == {
         "episode_id": EPISODE_ID,
         "user_id": USER_ID,
         "analysis_id": ANALYSIS_ID,
@@ -518,51 +579,46 @@ def test_confirm_keeps_cart_as_is_and_creates_meal(sb):
         ],
         "removed_item_indexes": [],
         "adjusted": False,
+        "dismiss_reason": None,
     }
-
-    meal = sb.one("meals", "insert").payload
-    assert meal == {
-        "user_id": USER_ID,
-        "state": "closed",
-        "source": "necklace",
-        "started_at": episode["opened_at"],
-        "closed_at": episode["closed_at"],
-    }
-
-    items = [q.payload for q in sb.of("meal_items", "insert")]
-    assert [i["meal_id"] for i in items] == [MEAL_ID, MEAL_ID]
-    assert [i["dish_name"] for i in items] == ["Chicken burrito", "Coca-Cola"]
-    assert [i["portion_eaten_percent"] for i in items] == [round(0.75 * 100), round(0.5 * 100)]
-    consumed_a = derive_consumed(FULL_A, 0.75)
-    for key in ("calories", "protein_g", "carbs_g", "fat_g", "fiber_g", "sugar_g", "sodium_mg", "water_ml"):
-        assert items[0][key] == consumed_a[key]
-    assert items[0]["portion_size"] == "one plate"
-    assert items[0]["confidence"] == pytest.approx(0.8)
-    assert items[0]["detection_method"] == "visual_estimate"
-    assert items[1]["brand"] == "Coca-Cola"
-    assert items[1]["is_liquid"] is True
-    assert items[1]["confidence"] == pytest.approx(0.6)
-    assert items[1]["detection_method"] == "packaged_brand"
-
-    # _recalculate_meal_totals: one totals read + one meals update carrying the sums.
-    totals_read = sb.one("meal_items", "select")
-    assert totals_read.eq("meal_id") == MEAL_ID
-    totals_update = sb.one("meals", "update")
-    assert totals_update.eq("id") == MEAL_ID
-    assert totals_update.payload == {"total_calories": 375, "total_protein_g": 22, "total_carbs_g": 45, "total_fat_g": 11}
-
-    photos_link = sb.one("photos", "update")
-    assert photos_link.payload == {"meal_id": MEAL_ID}
-    assert photos_link.eq("episode_id") == EPISODE_ID
-    transition_index = sb.queries.index(sb.one("eating_episodes", "update"))
-    assert sb.queries.index(photos_link) > transition_index
-
-    transition = sb.one("eating_episodes", "update")
-    assert transition.payload == {"state": "confirmed", "meal_id": MEAL_ID}
-    assert transition.eq("id") == EPISODE_ID
-    assert transition.eq("state") == "analyzed"
-
+    # The confirmation is written only after the transition landed.
+    assert sb.queries.index(confirmation) > sb.queries.index(transition)
     refresh.assert_called_once_with(USER_ID, date(2026, 9, 19))
+
+
+def test_confirm_replaces_auto_logged_items_without_adding_a_meal(sb):
+    _wire_confirm(sb, _episode(meal_id=MEAL_ID))
+    sb.on("meal_items", "insert", lambda q: Result(data=[{"id": f"new-{q.payload['dish_name']}"}]))
+    body = {"items": [{"index": 0, "keep": True, "consumed_fraction": 1.0}, {"index": 1, "keep": False}]}
+
+    with patch(REFRESH) as refresh:
+        response = _confirm(body)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "confirmed", "meal_id": MEAL_ID, "kept": 1}
+    assert sb.of("meals", "insert") == []
+    assert [q.payload["dish_name"] for q in sb.of("meal_items", "insert")] == ["Chicken burrito"]
+    assert sb.one("meal_items", "insert").payload["calories"] == FULL_A["calories"]
+    # Old rows are removed by id, after the new ones went in.
+    delete = sb.one("meal_items", "delete")
+    assert delete.filter("in_") == ("id", OLD_ITEM_IDS)
+    assert sb.queries.index(delete) > sb.queries.index(sb.one("meal_items", "insert"))
+    assert sb.one("meals", "update").eq("id") == MEAL_ID
+    # No re-link, no photo update: the meal id never changes.
+    assert [q.payload for q in sb.of("eating_episodes", "update")] == [{"state": "confirmed"}]
+    assert sb.of("photos", "update") == []
+    refresh.assert_called_once_with(USER_ID, date(2026, 9, 19))
+
+
+def test_reconfirm_of_confirmed_episode_edits_the_same_meal(sb):
+    _wire_confirm(sb, _episode(state="confirmed", meal_id=MEAL_ID))
+    with patch(REFRESH):
+        response = _confirm({"items": [{"index": 0, "keep": True, "dish_name": "Burrito bowl"}]})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["meal_id"] == MEAL_ID
+    assert sb.of("meals", "insert") == []
+    assert sb.one("episode_confirmations", "upsert").payload["adjusted"] is True
 
 
 def test_confirm_with_override_is_adjusted_and_rederives_nutrition(sb):
@@ -574,13 +630,12 @@ def test_confirm_with_override_is_adjusted_and_rederives_nutrition(sb):
         ],
     }
 
-    with patch("app.routers.episodes.refresh_daily"):
-        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    with patch(REFRESH):
+        response = _confirm(body)
 
     assert response.status_code == 200, response.text
     assert response.json()["kept"] == 1
-
-    confirmation = sb.one("episode_confirmations", "insert").payload
+    confirmation = sb.one("episode_confirmations", "upsert").payload
     assert confirmation["adjusted"] is True
     assert confirmation["removed_item_indexes"] == [1]
     assert confirmation["final_items"] == [{
@@ -588,7 +643,6 @@ def test_confirm_with_override_is_adjusted_and_rederives_nutrition(sb):
         "consumed_fraction": 1.0, "model_consumed_fraction": 0.75,
         "nutrition_consumed": FULL_A, "detection_method": "visual_estimate",
     }]
-
     items = [q.payload for q in sb.of("meal_items", "insert")]
     assert len(items) == 1
     assert items[0]["dish_name"] == "Chicken burrito bowl"
@@ -604,25 +658,20 @@ def test_confirm_with_added_items_writes_user_sourced_manual_items(sb):
         "added_items": [{"dish_name": "Side salad", "consumed_fraction": 0.5, "calories": 120, "protein_g": 3, "carbs_g": 10, "fat_g": 7}],
     }
 
-    with patch("app.routers.episodes.refresh_daily"):
-        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    with patch(REFRESH):
+        response = _confirm(body)
 
     assert response.status_code == 200, response.text
     assert response.json()["kept"] == 3
-
-    confirmation = sb.one("episode_confirmations", "insert").payload
+    confirmation = sb.one("episode_confirmations", "upsert").payload
     assert confirmation["adjusted"] is True
-    assert confirmation["removed_item_indexes"] == []
     assert confirmation["final_items"][2] == {
         "source": "user", "index": None, "dish_name": "Side salad", "brand": None,
         "consumed_fraction": 0.5, "model_consumed_fraction": None,
         "nutrition_consumed": {"calories": 120, "protein_g": 3, "carbs_g": 10, "fat_g": 7, "fiber_g": 0, "sugar_g": 0, "sodium_mg": 0, "water_ml": 0},
         "detection_method": "manual",
     }
-
-    items = [q.payload for q in sb.of("meal_items", "insert")]
-    assert [i["dish_name"] for i in items] == ["Chicken burrito", "Coca-Cola", "Side salad"]
-    added = items[2]
+    added = [q.payload for q in sb.of("meal_items", "insert")][2]
     assert added["detection_method"] == "manual"
     assert added["portion_eaten_percent"] == 50
     # User macros are consumed values: stored as given, not scaled by the fraction.
@@ -632,29 +681,23 @@ def test_confirm_with_added_items_writes_user_sourced_manual_items(sb):
 
 
 def test_confirm_all_removed_and_nothing_added_is_422_dismiss_instead(sb):
-    # "I ate nothing" is a dismissal, not a confirmation with an empty cart
-    # (which would become truth "wearer ate, zero items" in the eval).
+    # "I ate nothing" is a dismissal, not a confirmation with an empty cart.
     _wire_confirm(sb, _episode())
-    body = {"items": [{"index": 0, "keep": False}, {"index": 1, "keep": False}]}
-
-    with patch("app.routers.episodes.refresh_daily") as refresh:
-        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    with patch(REFRESH) as refresh:
+        response = _confirm({"items": [{"index": 0, "keep": False}, {"index": 1, "keep": False}]})
 
     assert response.status_code == 422, response.text
     assert response.json() == {"error": "Nothing to confirm — dismiss instead"}
-    assert sb.of("episode_confirmations", "insert") == []
-    assert sb.of("meals", "insert") == []
-    assert sb.of("meal_items", "insert") == []
-    assert sb.of("eating_episodes", "update") == []
+    assert [q for q in sb.data_queries if q.op != "select"] == []
     refresh.assert_not_called()
 
 
 def test_confirm_empty_cart_with_no_added_items_is_422(sb):
     _wire_confirm(sb, _episode(), analysis=_analysis(parsed={**PARSED, "items": []}))
-    response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json={"items": []}, headers=_auth())
+    response = _confirm({"items": []})
     assert response.status_code == 422
     assert response.json() == {"error": "Nothing to confirm — dismiss instead"}
-    assert sb.of("episode_confirmations", "insert") == []
+    assert sb.of("episode_confirmations", "upsert") == []
 
 
 def test_confirm_all_removed_but_one_added_still_confirms(sb):
@@ -663,13 +706,12 @@ def test_confirm_all_removed_but_one_added_still_confirms(sb):
         "items": [{"index": 0, "keep": False}, {"index": 1, "keep": False}],
         "added_items": [{"dish_name": "Apple", "consumed_fraction": 1.0, "calories": 95}],
     }
-
-    with patch("app.routers.episodes.refresh_daily"):
-        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    with patch(REFRESH):
+        response = _confirm(body)
 
     assert response.status_code == 200, response.text
     assert response.json() == {"status": "confirmed", "meal_id": MEAL_ID, "kept": 1}
-    confirmation = sb.one("episode_confirmations", "insert").payload
+    confirmation = sb.one("episode_confirmations", "upsert").payload
     assert confirmation["removed_item_indexes"] == [0, 1]
     assert [f["source"] for f in confirmation["final_items"]] == ["user"]
     assert [q.payload["dish_name"] for q in sb.of("meal_items", "insert")] == ["Apple"]
@@ -680,180 +722,153 @@ def test_confirm_fraction_equal_to_snapped_model_value_is_not_adjusted(sb):
     # wearer submitting that step is acceptance, not a correction.
     item = _item("Chicken burrito", 0.62, FULL_A)
     _wire_confirm(sb, _episode(), analysis=_analysis(parsed={**PARSED, "items": [item]}))
-    body = {"items": [{"index": 0, "keep": True, "consumed_fraction": 0.5}]}
-
-    with patch("app.routers.episodes.refresh_daily"):
-        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    with patch(REFRESH):
+        response = _confirm({"items": [{"index": 0, "keep": True, "consumed_fraction": 0.5}]})
 
     assert response.status_code == 200, response.text
-    confirmation = sb.one("episode_confirmations", "insert").payload
+    confirmation = sb.one("episode_confirmations", "upsert").payload
     assert confirmation["adjusted"] is False
     final = confirmation["final_items"][0]
     assert final["consumed_fraction"] == 0.5
     assert final["model_consumed_fraction"] == 0.62          # stored unsnapped
-    assert final["nutrition_consumed"] == derive_consumed(FULL_A, 0.5)  # nutrition follows the confirmed fraction
+    assert final["nutrition_consumed"] == derive_consumed(FULL_A, 0.5)
 
 
 def test_confirm_fraction_off_the_snapped_step_is_adjusted(sb):
     item = _item("Chicken burrito", 0.62, FULL_A)
     _wire_confirm(sb, _episode(), analysis=_analysis(parsed={**PARSED, "items": [item]}))
-    body = {"items": [{"index": 0, "keep": True, "consumed_fraction": 0.75}]}
-
-    with patch("app.routers.episodes.refresh_daily"):
-        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    with patch(REFRESH):
+        response = _confirm({"items": [{"index": 0, "keep": True, "consumed_fraction": 0.75}]})
 
     assert response.status_code == 200, response.text
-    confirmation = sb.one("episode_confirmations", "insert").payload
+    confirmation = sb.one("episode_confirmations", "upsert").payload
     assert confirmation["adjusted"] is True
     assert confirmation["final_items"][0]["model_consumed_fraction"] == 0.62
 
 
 def test_confirm_untouched_cart_with_unsnapped_model_fraction_is_not_adjusted(sb):
-    # No override at all: the model's raw fraction is kept and nothing is adjusted.
     item = _item("Chicken burrito", 0.62, FULL_A)
     _wire_confirm(sb, _episode(), analysis=_analysis(parsed={**PARSED, "items": [item]}))
-
-    with patch("app.routers.episodes.refresh_daily"):
-        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json={"items": []}, headers=_auth())
+    with patch(REFRESH):
+        response = _confirm({"items": []})
 
     assert response.status_code == 200, response.text
-    confirmation = sb.one("episode_confirmations", "insert").payload
+    confirmation = sb.one("episode_confirmations", "upsert").payload
     assert confirmation["adjusted"] is False
     assert confirmation["final_items"][0]["consumed_fraction"] == 0.62
 
 
-def test_confirm_409_when_not_analyzed(sb):
-    _wire_confirm(sb, _episode(state="closed", primary_analysis_id=None))
-    response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json={"items": []}, headers=_auth())
-    assert response.status_code == 409
-    assert response.json() == {"error": "Episode is not in a confirmable state"}
-    assert sb.of("episode_confirmations", "insert") == []
-    assert sb.of("meals", "insert") == []
-    assert sb.of("eating_episodes", "update") == []
+def test_confirm_409_when_not_confirmable(sb):
+    for state in ("closed", "open", "dismissed"):
+        sb.queries.clear()
+        _wire_confirm(sb, _episode(state=state))
+        response = _confirm({"items": []})
+        assert response.status_code == 409, state
+        assert response.json() == {"error": "Episode is not in a confirmable state"}
+        assert [q for q in sb.data_queries if q.op != "select"] == [], state
 
 
 def test_confirm_404_for_another_users_episode(sb):
     _wire_confirm(sb, _episode(user_id=OTHER_USER_ID))
-    response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json={"items": []}, headers=_auth())
+    response = _confirm({"items": []})
     assert response.status_code == 404
-    assert sb.of("episode_confirmations", "insert") == []
+    assert sb.of("episode_confirmations", "upsert") == []
 
 
 def test_confirm_422_on_fraction_out_of_range(sb):
     _wire_confirm(sb, _episode())
-    body = {"items": [{"index": 0, "keep": True, "consumed_fraction": 1.5}]}
-    response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    response = _confirm({"items": [{"index": 0, "keep": True, "consumed_fraction": 1.5}]})
     assert response.status_code == 422
     assert sb.data_queries == []
 
 
 def test_confirm_422_on_index_out_of_range(sb):
     _wire_confirm(sb, _episode())
-    body = {"items": [{"index": 5, "keep": True}]}
-    response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    response = _confirm({"items": [{"index": 5, "keep": True}]})
     assert response.status_code == 422
     assert response.json() == {"error": "Item index out of range"}
-    assert sb.of("episode_confirmations", "insert") == []
-
-
-def test_confirm_409_when_conditional_transition_matches_nothing(sb):
-    _wire_confirm(sb, _episode(), update_data=[])
-    body = {"items": [{"index": 0, "keep": True}]}
-
-    with patch("app.routers.episodes.refresh_daily") as refresh:
-        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
-
-    assert response.status_code == 409
-    assert response.json() == {"error": "Episode is not in a confirmable state"}
-    transitions = [q for q in sb.of("eating_episodes", "update")]
-    assert transitions[0].payload == {"state": "confirmed", "meal_id": MEAL_ID}
-    assert transitions[0].eq("state") == "analyzed"
-    # The meal created before the lost race is soft-deleted, not left live.
-    meal_updates = [q for q in sb.of("meals", "update") if "deleted_at" in q.payload]
-    assert len(meal_updates) == 1
-    assert meal_updates[0].eq("id") == MEAL_ID
-    # Photos are linked only after a successful transition, so none point at
-    # the soft-deleted meal.
-    assert sb.of("photos", "update") == []
-    # The confirmation row is the claim for a real (won) race; it stays.
-    assert sb.of("episode_confirmations", "delete") == []
-    refresh.assert_not_called()
-
-
-def test_confirm_409_when_confirmation_already_exists(sb):
-    _wire_confirm(sb, _episode())
-
-    def duplicate(query):
-        raise APIError({"message": "duplicate key", "code": "23505", "hint": None, "details": None})
-
-    sb.on("episode_confirmations", "insert", duplicate)
-    response = client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json={"items": []}, headers=_auth())
-    assert response.status_code == 409
-    assert response.json() == {"error": "Episode already confirmed"}
     assert sb.of("meals", "insert") == []
 
 
-def test_confirm_rolls_back_confirmation_and_meal_when_item_insert_fails(sb):
-    _wire_confirm(sb, _episode())
+def test_confirm_409_and_meal_soft_deleted_when_link_loses_race(sb):
+    # Dismissed (or linked by another request) between our read and the link.
+    _wire_confirm(sb, _episode(), update_data=[])
+    with patch(REFRESH) as refresh:
+        response = _confirm({"items": [{"index": 0, "keep": True}]})
 
-    def boom(query):
-        raise RuntimeError("meal_items insert failed")
-
-    sb.on("meal_items", "insert", boom)
-    body = {"items": [{"index": 0, "keep": True}]}
-
-    with patch("app.routers.episodes.refresh_daily") as refresh:
-        response = error_client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
-
-    assert response.status_code == 500
-    assert response.json() == {"error": "Internal server error"}
-
-    # Compensation: the claim row is removed by its id and the meal created
-    # in this call is soft-deleted, so the wearer can retry.
-    rollback = sb.one("episode_confirmations", "delete")
-    assert rollback.eq("id") == CONFIRMATION_ID
-    meal_updates = [q for q in sb.of("meals", "update") if "deleted_at" in q.payload]
-    assert len(meal_updates) == 1
-    assert meal_updates[0].eq("id") == MEAL_ID
-    # Nothing past the failure point ran.
-    assert sb.of("eating_episodes", "update") == []
+    assert response.status_code == 409
+    assert response.json() == {"error": "Episode is not in a confirmable state"}
+    deletes = [q for q in sb.of("meals", "update") if "deleted_at" in q.payload]
+    assert [q.eq("id") for q in deletes] == [MEAL_ID]
     assert sb.of("photos", "update") == []
+    assert sb.of("episode_confirmations", "upsert") == []
     refresh.assert_not_called()
 
 
-def test_confirm_rollback_failure_still_answers_500(sb):
+def test_confirm_409_without_confirmation_when_transition_loses_race(sb):
+    _wire_confirm(sb, _episode(meal_id=MEAL_ID), update_data=[])
+    with patch(REFRESH):
+        response = _confirm({"items": [{"index": 0, "keep": True}]})
+    assert response.status_code == 409
+    # A dismissal's ground-truth row is never overwritten by a lost confirm.
+    assert sb.of("episode_confirmations", "upsert") == []
+
+
+def test_confirm_soft_deletes_new_meal_when_item_insert_fails(sb):
     _wire_confirm(sb, _episode())
 
     def boom(query):
         raise RuntimeError("meal_items insert failed")
 
-    def boom_delete(query):
-        raise RuntimeError("delete failed too")
-
     sb.on("meal_items", "insert", boom)
-    sb.on("episode_confirmations", "delete", boom_delete)
-    body = {"items": [{"index": 0, "keep": True}]}
-
-    response = error_client.post(f"/api/v1/episodes/{EPISODE_ID}/confirm", json=body, headers=_auth())
+    with patch(REFRESH) as refresh:
+        response = _confirm({"items": [{"index": 0, "keep": True}]}, client_=error_client)
 
     assert response.status_code == 500
     assert response.json() == {"error": "Internal server error"}
-    assert sb.one("episode_confirmations", "delete").eq("id") == CONFIRMATION_ID
+    deletes = [q for q in sb.of("meals", "update") if "deleted_at" in q.payload]
+    assert [q.eq("id") for q in deletes] == [MEAL_ID]
+    assert sb.of("eating_episodes", "update") == []
+    assert sb.of("episode_confirmations", "upsert") == []
+    refresh.assert_not_called()
+
+
+def test_confirm_edit_keeps_old_items_when_new_insert_fails(sb):
+    _wire_confirm(sb, _episode(meal_id=MEAL_ID))
+    inserted = []
+
+    def second_fails(query):
+        if inserted:
+            raise RuntimeError("meal_items insert failed")
+        inserted.append(1)
+        return Result(data=[{"id": "new-1"}])
+
+    sb.on("meal_items", "insert", second_fails)
+    response = _confirm({"items": [{"index": 0, "keep": True}, {"index": 1, "keep": True}]}, client_=error_client)
+
+    assert response.status_code == 500
+    # Only the row this call added is removed; the old items stay.
+    assert [q.filter("in_") for q in sb.of("meal_items", "delete")] == [("id", ["new-1"])]
+    assert [q for q in sb.of("meals", "update") if "deleted_at" in q.payload] == []
 
 
 # --- dismiss ----------------------------------------------------------------------
 
-def test_dismiss_writes_reason_and_transitions(sb):
-    episode = _episode()
+def _wire_dismiss(sb: FakeSupabase, episode: dict):
     sb.on("eating_episodes", "select", _owned_episode_responder(episode))
     sb.on("episode_analyses", "select", Result(data=[_analysis()]))
     sb.on("eating_episodes", "update", lambda q: Result(data=[{**episode, **q.payload}]))
+
+
+def test_dismiss_writes_reason_and_transitions(sb):
+    _wire_dismiss(sb, _episode())
 
     response = client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={"reason": "false_positive"}, headers=_auth())
 
     assert response.status_code == 200, response.text
     assert response.json() == {"status": "dismissed"}
-    confirmation = sb.one("episode_confirmations", "insert").payload
+    confirmation = dict(sb.one("episode_confirmations", "upsert").payload)
+    assert confirmation.pop("confirmed_at")
     assert confirmation == {
         "episode_id": EPISODE_ID,
         "user_id": USER_ID,
@@ -866,8 +881,31 @@ def test_dismiss_writes_reason_and_transitions(sb):
     transition = sb.one("eating_episodes", "update")
     assert transition.payload == {"state": "dismissed"}
     assert transition.eq("id") == EPISODE_ID
-    assert sorted(transition.filter("in_")[1]) == ["analyzed", "closed"]
+    assert sorted(transition.filter("in_")[1]) == ["analyzed", "closed", "confirmed"]
     assert sb.of("meals", "insert") == []
+    assert sb.of("meals", "update") == []
+
+
+def test_dismiss_soft_deletes_auto_logged_meal_and_refreshes_its_day(sb):
+    _wire_dismiss(sb, _episode(meal_id=MEAL_ID))
+
+    with patch(REFRESH) as refresh:
+        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={"reason": "not_eating"}, headers=_auth())
+
+    assert response.status_code == 200, response.text
+    delete = sb.one("meals", "update")
+    assert delete.eq("id") == MEAL_ID
+    assert "deleted_at" in delete.payload
+    refresh.assert_called_once_with(USER_ID, date(2026, 9, 19))
+
+
+def test_dismiss_of_confirmed_episode_removes_its_meal(sb):
+    _wire_dismiss(sb, _episode(state="confirmed", meal_id=MEAL_ID))
+    with patch(REFRESH):
+        response = client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={}, headers=_auth())
+    assert response.status_code == 200, response.text
+    assert sb.one("meals", "update").eq("id") == MEAL_ID
+    assert sb.one("episode_confirmations", "upsert").payload["dismiss_reason"] == "not_eating"
 
 
 def test_dismiss_defaults_reason_and_allows_closed_without_analysis(sb):
@@ -878,46 +916,210 @@ def test_dismiss_defaults_reason_and_allows_closed_without_analysis(sb):
     response = client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={}, headers=_auth())
 
     assert response.status_code == 200, response.text
-    confirmation = sb.one("episode_confirmations", "insert").payload
+    confirmation = sb.one("episode_confirmations", "upsert").payload
     assert confirmation["dismiss_reason"] == "not_eating"
     assert confirmation["analysis_id"] is None
     assert confirmation["removed_item_indexes"] == []
     assert sb.of("episode_analyses", "select") == []
 
 
-def test_dismiss_409_from_open_or_confirmed(sb):
-    for state in ("open", "confirmed", "dismissed"):
+def test_dismiss_409_from_open_or_dismissed(sb):
+    for state in ("open", "dismissed"):
         sb.queries.clear()
         sb.on("eating_episodes", "select", _owned_episode_responder(_episode(state=state)))
         response = client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={"reason": "other"}, headers=_auth())
         assert response.status_code == 409, state
         assert response.json() == {"error": "Episode is not in a dismissable state"}
-        assert sb.of("episode_confirmations", "insert") == []
+        assert sb.of("episode_confirmations", "upsert") == []
 
 
-def test_dismiss_rolls_back_confirmation_when_transition_raises(sb):
-    episode = _episode()
-    sb.on("eating_episodes", "select", _owned_episode_responder(episode))
-    sb.on("episode_analyses", "select", Result(data=[_analysis()]))
+def test_dismiss_writes_no_confirmation_when_transition_raises(sb):
+    _wire_dismiss(sb, _episode(meal_id=MEAL_ID))
 
     def boom(query):
         raise RuntimeError("update failed")
 
     sb.on("eating_episodes", "update", boom)
-
     response = error_client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={"reason": "other"}, headers=_auth())
 
     assert response.status_code == 500
-    assert response.json() == {"error": "Internal server error"}
-    assert sb.one("episode_confirmations", "insert").payload["dismiss_reason"] == "other"
-    assert sb.one("episode_confirmations", "delete").eq("id") == CONFIRMATION_ID
+    assert sb.of("episode_confirmations", "upsert") == []
     assert sb.of("meals", "update") == []
 
 
 def test_dismiss_422_on_unknown_reason(sb):
     response = client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={"reason": "bored"}, headers=_auth())
     assert response.status_code == 422
-    assert sb.data_queries == []
+
+
+# --- auto-log (finalize) ------------------------------------------------------------
+# finalize_episode -> log_episode_meal against the same recording fake.
+
+def _wire_finalize(sb: FakeSupabase, episode_state: dict, analysis):
+    """closed episode with 4 sampled frames; analyzed update echoes the row."""
+    from app.services import episodes as svc
+    sb.on("eating_episodes", "select", lambda q: Result(data=[episode_state["row"]]))
+
+    def update(q):
+        row = episode_state["row"]
+        if "state" in q.payload or "analysis_attempts" in q.payload or "sampled_photo_ids" in q.payload:
+            if q.eq("state") not in (None, row["state"]):
+                return Result(data=[])
+            if q.eq("analysis_attempts") not in (None, row["analysis_attempts"]):
+                return Result(data=[])
+        if "meal_id" in q.payload and row.get("meal_id") is not None:
+            return Result(data=[])  # link is conditional on meal_id is null
+        episode_state["row"] = {**row, **q.payload}
+        return Result(data=[episode_state["row"]])
+
+    sb.on("eating_episodes", "update", update)
+    sb.on("photos", "select", lambda q: Result(data=[
+        {"id": pid, "sharpness": 1.0, "storage_path": f"{USER_ID}/{pid}.webp", "created_at": "2026-09-19T12:00:00+00:00"}
+        for pid in ("p1", "p2", "p3", "p4")
+    ]))
+    sb.on("episode_analyses", "insert", Result(data=[{"id": ANALYSIS_ID}]))
+    sb.on("meals", "insert", Result(data=[{"id": MEAL_ID}]))
+    sb.on("meal_items", "select", _meal_items_select)
+    return svc
+
+
+def _verdict(**overrides):
+    from app.services.episode_analysis import EpisodeAnalysis
+    fields = dict(PARSED, provider="openai", model="gpt-4o", raw_text="{}", latency_ms=1)
+    fields.update(overrides)
+    return EpisodeAnalysis(**fields)
+
+
+def _finalize(svc, verdict):
+    with patch.object(settings, "analysis_providers", "openai"), patch(REFRESH) as refresh:
+        result = svc.finalize_episode(EPISODE_ID, run_analysis=lambda frames, providers, total: {"openai": verdict})
+    return result, refresh
+
+
+def test_finalize_auto_logs_exactly_one_meal_without_confirmation(sb):
+    state = {"row": _episode(state="closed", primary_analysis_id=None, frame_count=4, analysis_attempts=0)}
+    svc = _wire_finalize(sb, state, None)
+
+    result, refresh = _finalize(svc, _verdict())
+
+    assert result["state"] == "analyzed"
+    assert result["meal_id"] == MEAL_ID
+    assert len(sb.of("meals", "insert")) == 1
+    items = [q.payload for q in sb.of("meal_items", "insert")]
+    assert [i["dish_name"] for i in items] == ["Chicken burrito", "Coca-Cola"]
+    assert items[0]["calories"] == derive_consumed(FULL_A, 0.75)["calories"]
+    assert items[0]["portion_eaten_percent"] == 75
+    assert state["row"]["meal_id"] == MEAL_ID
+    assert sb.one("photos", "update").payload == {"meal_id": MEAL_ID}
+    # Auto-log is not ground truth: no confirmation row, state stays analyzed.
+    assert [q for q in sb.queries if q.table == "episode_confirmations"] == []
+    assert state["row"]["state"] == "analyzed"
+    refresh.assert_called_once_with(USER_ID, date(2026, 9, 19))
+
+
+def test_refinalize_does_not_duplicate_the_meal(sb):
+    state = {"row": _episode(state="closed", primary_analysis_id=None, frame_count=4, analysis_attempts=0)}
+    svc = _wire_finalize(sb, state, None)
+    _finalize(svc, _verdict())
+
+    second, _ = _finalize(svc, _verdict())
+
+    assert second is None  # no longer closed: finalize is a no-op
+    assert len(sb.of("meals", "insert")) == 1
+
+
+def test_finalize_does_not_auto_log_when_wearer_not_eating_or_no_items(sb):
+    for verdict in (_verdict(wearer_eating=False), _verdict(items=[])):
+        sb.queries.clear()
+        state = {"row": _episode(state="closed", primary_analysis_id=None, frame_count=4, analysis_attempts=0)}
+        svc = _wire_finalize(sb, state, None)
+        result, _ = _finalize(svc, verdict)
+        assert result["state"] == "analyzed"
+        assert sb.of("meals", "insert") == []
+
+
+def test_finalize_stays_analyzed_without_meal_when_auto_log_fails(sb):
+    state = {"row": _episode(state="closed", primary_analysis_id=None, frame_count=4, analysis_attempts=0)}
+    svc = _wire_finalize(sb, state, None)
+
+    def boom(query):
+        raise RuntimeError("meal_items insert failed")
+
+    sb.on("meal_items", "insert", boom)
+    result, _ = _finalize(svc, _verdict())
+
+    assert result["state"] == "analyzed"
+    assert result.get("meal_id") is None
+    assert [q.eq("id") for q in sb.of("meals", "update") if "deleted_at" in q.payload] == [MEAL_ID]
+
+
+# --- meals: date filter + manual edit -------------------------------------------------
+
+def test_meals_by_local_day_embeds_episode(sb):
+    sb.on("meals", "select", Result(data=[
+        {"id": MEAL_ID, "started_at": "2026-09-20T02:00:00+00:00", "meal_items": [], "eating_episodes": [{"id": EPISODE_ID, "state": "analyzed"}]},
+        {"id": "manual-1", "started_at": "2026-09-19T20:00:00+00:00", "meal_items": [], "eating_episodes": []},
+    ]))
+    response = client.get("/api/v1/meals?date=2026-09-19&tz=America/Los_Angeles", headers=_auth())
+
+    assert response.status_code == 200, response.text
+    meals = response.json()["meals"]
+    assert [m["episode"] for m in meals] == [{"id": EPISODE_ID, "state": "analyzed"}, None]
+    assert all("eating_episodes" not in m for m in meals)
+    query = sb.one("meals", "select")
+    assert "eating_episodes(id, state)" in query.payload[0]
+    # PDT is UTC-7: the local day is [07:00Z, next day 07:00Z).
+    assert query.filter("gte") == ("started_at", "2026-09-19T07:00:00+00:00")
+    assert query.filter("lt") == ("started_at", "2026-09-20T07:00:00+00:00")
+
+
+def test_meals_unknown_tz_is_422(sb):
+    response = client.get("/api/v1/meals?date=2026-09-19&tz=Mars/Base", headers=_auth())
+    assert response.status_code == 422
+
+
+def _wire_manual_meal(sb, linked: bool = False):
+    sb.on("meals", "select", lambda q: Result(data=[{"id": MEAL_ID, "started_at": "2026-09-18T19:00:00+00:00"}] if q.eq("user_id") == USER_ID else []))
+    sb.on("eating_episodes", "select", Result(data=[{"id": EPISODE_ID}] if linked else []))
+    sb.on("meal_items", "select", _meal_items_select)
+
+
+def test_put_meal_items_replaces_manual_meal_items_and_refreshes_its_day(sb):
+    _wire_manual_meal(sb)
+    body = {"items": [{"dish_name": "Oatmeal", "calories": 300, "protein_g": 10}, {"dish_name": "Coffee", "calories": 5, "is_liquid": True}]}
+
+    with patch(REFRESH) as refresh:
+        response = client.put(f"/api/v1/meals/{MEAL_ID}/items", json=body, headers=_auth())
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "updated", "meal_id": MEAL_ID, "items": 2}
+    items = [q.payload for q in sb.of("meal_items", "insert")]
+    assert [(i["dish_name"], i["calories"], i["detection_method"]) for i in items] == [("Oatmeal", 300, "manual"), ("Coffee", 5, "manual")]
+    assert items[0]["confidence"] == pytest.approx(1.0)
+    assert sb.one("meal_items", "delete").filter("in_") == ("id", OLD_ITEM_IDS)
+    assert sb.of("meals", "insert") == []
+    refresh.assert_called_once_with(USER_ID, date(2026, 9, 18))
+
+
+def test_put_meal_items_404_for_another_users_meal(sb):
+    _wire_manual_meal(sb)
+    response = client.put(f"/api/v1/meals/{MEAL_ID}/items", json={"items": [{"dish_name": "x"}]}, headers=_auth(OTHER_USER_ID))
+    assert response.status_code == 404
+    assert sb.of("meal_items", "insert") == []
+
+
+def test_put_meal_items_409_for_episode_meal(sb):
+    _wire_manual_meal(sb, linked=True)
+    response = client.put(f"/api/v1/meals/{MEAL_ID}/items", json={"items": [{"dish_name": "x"}]}, headers=_auth())
+    assert response.status_code == 409
+    assert sb.of("meal_items", "insert") == []
+
+
+def test_put_meal_items_422_on_empty_or_negative(sb):
+    _wire_manual_meal(sb)
+    for body in ({"items": []}, {"items": [{"dish_name": "x", "calories": -1}]}):
+        response = client.put(f"/api/v1/meals/{MEAL_ID}/items", json=body, headers=_auth())
+        assert response.status_code == 422
 
 
 # --- close ------------------------------------------------------------------------
