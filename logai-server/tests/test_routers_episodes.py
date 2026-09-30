@@ -1057,15 +1057,17 @@ def test_finalize_stays_analyzed_without_meal_when_auto_log_fails(sb):
 
 def test_meals_by_local_day_embeds_episode(sb):
     sb.on("meals", "select", Result(data=[
-        {"id": MEAL_ID, "started_at": "2026-09-20T02:00:00+00:00", "meal_items": [], "eating_episodes": [{"id": EPISODE_ID, "state": "analyzed"}]},
+        {"id": MEAL_ID, "started_at": "2026-09-20T02:00:00+00:00", "meal_items": [], "eating_episodes": [{"id": EPISODE_ID, "state": "analyzed"}], "photos": [{"storage_path": "u/p1.jpg"}]},
         {"id": "manual-1", "started_at": "2026-09-19T20:00:00+00:00", "meal_items": [], "eating_episodes": []},
     ]))
+    sb.storage.from_.return_value.create_signed_urls.side_effect = lambda paths, ttl: _signed(paths)
     response = client.get("/api/v1/meals?date=2026-09-19&tz=America/Los_Angeles", headers=_auth())
 
     assert response.status_code == 200, response.text
     meals = response.json()["meals"]
     assert [m["episode"] for m in meals] == [{"id": EPISODE_ID, "state": "analyzed"}, None]
-    assert all("eating_episodes" not in m for m in meals)
+    assert all("eating_episodes" not in m and "photos" not in m for m in meals)
+    assert [m["thumbnail_url"] is None for m in meals] == [False, True]
     query = sb.one("meals", "select")
     assert "eating_episodes(id, state)" in query.payload[0]
     # PDT is UTC-7: the local day is [07:00Z, next day 07:00Z).

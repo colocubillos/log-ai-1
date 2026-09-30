@@ -8,6 +8,7 @@ from app.core.security import get_current_user
 from app.core.supabase import get_supabase_client
 from app.models.schemas import ManualMealRequest, MealItemsReplaceRequest
 from app.models.enums import MealState
+from app.routers.episodes import _signed_urls
 from app.services.meal_state import _sanitize_analysis, refresh_daily_quietly, replace_meal_items
 from app.services.nutrition import aggregate_day, refresh_daily
 
@@ -60,11 +61,12 @@ def get_meals(
 ):
     """Newest meals first (100 max), or one local day's with ?date=&tz=.
     Each meal carries `episode`: the {id, state} of the eating episode that
-    logged it (drives the "Auto-logged · Review" badge), or null."""
+    logged it (drives the "Auto-logged · Review" badge), or null, and
+    `thumbnail_url`: a signed URL of one of its photos, or null."""
     sb = get_supabase_client()
     query = (
         sb.table("meals")
-        .select("*, meal_items(*), eating_episodes(id, state)")
+        .select("*, meal_items(*), eating_episodes(id, state), photos(storage_path)")
         .eq("user_id", user["id"])
         .is_("deleted_at", "null")
     )
@@ -73,9 +75,16 @@ def get_meals(
         query = query.gte("started_at", start).lt("started_at", end)
     result = query.order("started_at", desc=True).limit(100).execute()
     meals = list(result.data or [])
+    thumb_path = {}
     for meal in meals:
         episodes = meal.pop("eating_episodes", None) or []
         meal["episode"] = episodes[0] if episodes else None
+        photos = meal.pop("photos", None) or []
+        if photos:
+            thumb_path[meal["id"]] = photos[0].get("storage_path")
+    urls = _signed_urls(sb, list(thumb_path.values()))
+    for meal in meals:
+        meal["thumbnail_url"] = urls.get(thumb_path.get(meal["id"]))
     return {"meals": meals}
 
 
