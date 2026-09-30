@@ -1,17 +1,21 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { api } from "@/lib/api";
 import { getAccessToken } from "@/lib/supabase/token";
+import CartEditor, {
+  cartIsValid,
+  snapFraction,
+  userRowNutrition,
+  type CartRow,
+} from "@/components/CartEditor";
 import type {
   AddedItem,
   ConfirmItem,
   DismissReason,
   EpisodeDetail,
 } from "@/lib/types/episodes";
-
-const FRACTION_OPTIONS = [0, 0.25, 0.5, 0.75, 1] as const;
 
 const DISMISS_REASONS: { value: DismissReason; label: string }[] = [
   { value: "not_eating", label: "Not eating" },
@@ -27,12 +31,6 @@ const AUTO_DISMISSED_LABEL = "Auto-dismissed (too few photos)";
 function dismissReasonLabel(reason: string | null | undefined): string {
   if (reason == null) return AUTO_DISMISSED_LABEL;
   return DISMISS_REASONS.find((r) => r.value === reason)?.label ?? reason;
-}
-
-function snapFraction(value: number): number {
-  return FRACTION_OPTIONS.reduce((closest, candidate) =>
-    Math.abs(candidate - value) < Math.abs(closest - value) ? candidate : closest
-  );
 }
 
 function formatTimeRange(openedAt: string, lastFoodAt: string): string {
@@ -60,17 +58,41 @@ function formatOffset(takenAt: string, firstTakenAt: string): string {
   return `t+${m}:${s.toString().padStart(2, "0")}`;
 }
 
-interface CartRowState {
-  index: number;
-  keep: boolean;
-  dish_name: string;
-  consumed_fraction: number;
-}
-
-interface AddedRowState {
-  dish_name: string;
-  consumed_fraction: number;
-  calories: string;
+// Cart rows for an episode: the model's items, overlaid with the wearer's
+// last review when the episode was already confirmed, plus the items they
+// added then.
+function rowsOf(detail: EpisodeDetail): CartRow[] {
+  const finals = detail.state === "confirmed" ? detail.confirmation?.final_items ?? [] : [];
+  const finalByIndex = new Map(finals.filter((f) => f.source === "model").map((f) => [f.index, f]));
+  const reviewed = finals.length > 0;
+  const modelRows: CartRow[] = detail.cart.map((c) => {
+    const final = finalByIndex.get(c.index);
+    return {
+      key: `model-${c.index}`,
+      index: c.index,
+      keep: reviewed ? final !== undefined : true,
+      dish_name: final?.dish_name ?? c.dish_name,
+      consumed_fraction: snapFraction(final?.consumed_fraction ?? c.consumed_fraction),
+      calories: "",
+      fullCalories: c.nutrition_full_portion.calories,
+      hint: [c.brand, c.portion_size_start].filter(Boolean).join(" · "),
+      modelFraction: c.consumed_fraction,
+    };
+  });
+  const userRows: CartRow[] = finals
+    .filter((f) => f.source === "user")
+    .map((f, i) => ({
+      key: `user-${i}`,
+      index: null,
+      keep: true,
+      dish_name: f.dish_name,
+      consumed_fraction: snapFraction(f.consumed_fraction),
+      calories: String(Math.round(f.nutrition_consumed.calories)),
+      fullCalories: 0,
+      hint: "you added",
+      saved: f.nutrition_consumed,
+    }));
+  return [...modelRows, ...userRows];
 }
 
 export default function EpisodeDetailPage() {
@@ -82,8 +104,7 @@ export default function EpisodeDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [items, setItems] = useState<CartRowState[]>([]);
-  const [added, setAdded] = useState<AddedRowState[]>([]);
+  const [rows, setRows] = useState<CartRow[]>([]);
   const [dismissReason, setDismissReason] = useState<DismissReason>("not_eating");
 
   const [submitting, setSubmitting] = useState(false);
@@ -96,15 +117,7 @@ export default function EpisodeDetailPage() {
       const token = await getAccessToken();
       const detail = await api.getEpisode(token, episodeId);
       setEpisode(detail);
-      setItems(
-        detail.cart.map((c) => ({
-          index: c.index,
-          keep: true,
-          dish_name: c.dish_name,
-          consumed_fraction: snapFraction(c.consumed_fraction),
-        }))
-      );
-      setAdded([]);
+      setRows(rowsOf(detail));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load episode");
     } finally {
@@ -117,33 +130,14 @@ export default function EpisodeDetailPage() {
     load();
   }, [load]);
 
-  const cartByIndex = useMemo(() => {
-    const map = new Map<number, EpisodeDetail["cart"][number]>();
-    episode?.cart.forEach((c) => map.set(c.index, c));
-    return map;
-  }, [episode]);
+  const confirmCount = rows.filter((r) => r.keep && (r.index !== null || r.dish_name.trim())).length;
+  // A confirmed episode stays editable: re-confirming replaces its meal's items.
+  const editable = episode?.state === "analyzed" || episode?.state === "confirmed";
+  const canDismiss = editable || episode?.state === "closed";
 
-  const keptCount = items.filter((i) => i.keep).length;
-  const confirmCount = keptCount + added.length;
-  const readOnly = episode ? episode.state !== "analyzed" : false;
-  const canConfirm = episode?.state === "analyzed";
-  const canDismiss = episode?.state === "analyzed" || episode?.state === "closed";
-  const hasEmptyKeptName = items.some((i) => i.keep && i.dish_name.trim().length === 0);
-
-  function updateItem(index: number, patch: Partial<CartRowState>) {
-    setItems((prev) => prev.map((i) => (i.index === index ? { ...i, ...patch } : i)));
-  }
-
-  function addBlankItem() {
-    setAdded((prev) => [...prev, { dish_name: "", consumed_fraction: 1, calories: "" }]);
-  }
-
-  function updateAdded(idx: number, patch: Partial<AddedRowState>) {
-    setAdded((prev) => prev.map((a, i) => (i === idx ? { ...a, ...patch } : a)));
-  }
-
-  function removeAdded(idx: number) {
-    setAdded((prev) => prev.filter((_, i) => i !== idx));
+  function goBack() {
+    if (window.history.length > 1) router.back();
+    else router.push("/episodes");
   }
 
   async function handleConfirm() {
@@ -152,31 +146,33 @@ export default function EpisodeDetailPage() {
     setSubmitError(null);
     try {
       const token = await getAccessToken();
-      const confirmItems: ConfirmItem[] = items.map((i) => {
-        const modelDishName = cartByIndex.get(i.index)?.dish_name;
-        const trimmedName = i.dish_name.trim();
-        // Omit dish_name when blank (server keeps the model's name) or
-        // unchanged from the model's value — only send real overrides.
-        const includeName = trimmedName.length > 0 && trimmedName !== modelDishName;
-        return {
-          index: i.index,
-          keep: i.keep,
-          consumed_fraction: i.consumed_fraction,
-          ...(includeName ? { dish_name: trimmedName } : {}),
-        };
-      });
-      const addedItems: AddedItem[] = added
-        .filter((a) => a.dish_name.trim().length > 0)
-        .map((a) => ({
-          dish_name: a.dish_name.trim(),
-          consumed_fraction: a.consumed_fraction,
-          calories: a.calories.trim() === "" ? 0 : Math.max(0, Math.round(Number(a.calories))),
+      const modelName = new Map(episode.cart.map((c) => [c.index, c.dish_name]));
+      const confirmItems: ConfirmItem[] = rows
+        .filter((r) => r.index !== null)
+        .map((r) => {
+          const trimmedName = r.dish_name.trim();
+          // Omit dish_name when blank (server keeps the model's name) or
+          // unchanged from the model's value — only send real overrides.
+          const includeName = trimmedName.length > 0 && trimmedName !== modelName.get(r.index as number);
+          return {
+            index: r.index as number,
+            keep: r.keep,
+            consumed_fraction: r.consumed_fraction,
+            ...(includeName ? { dish_name: trimmedName } : {}),
+          };
+        });
+      const addedItems: AddedItem[] = rows
+        .filter((r) => r.index === null && r.dish_name.trim().length > 0)
+        .map((r) => ({
+          dish_name: r.dish_name.trim(),
+          consumed_fraction: r.consumed_fraction,
+          ...userRowNutrition(r),
         }));
       await api.confirmEpisode(token, episode.id, {
         items: confirmItems,
         added_items: addedItems,
       });
-      router.push("/episodes");
+      goBack();
     } catch (e) {
       setSubmitError(e instanceof Error ? e.message : "Failed to confirm episode");
     } finally {
@@ -191,7 +187,7 @@ export default function EpisodeDetailPage() {
     try {
       const token = await getAccessToken();
       await api.dismissEpisode(token, episode.id, dismissReason);
-      router.push("/episodes");
+      goBack();
     } catch (e) {
       setSubmitError(e instanceof Error ? e.message : "Failed to dismiss episode");
     } finally {
@@ -246,8 +242,11 @@ export default function EpisodeDetailPage() {
         {episode.wearer_evidence && (
           <p className="text-xs text-gray-500">{episode.wearer_evidence}</p>
         )}
-        {readOnly && (
-          <p className="mt-2 text-sm text-amber-400">Already {episode.state}</p>
+        {episode.state === "confirmed" && (
+          <p className="mt-2 text-sm text-green-400">Reviewed · edits replace the logged meal</p>
+        )}
+        {episode.state === "analyzed" && episode.meal_id && (
+          <p className="mt-2 text-sm text-amber-400">Auto-logged · review it below</p>
         )}
       </div>
 
@@ -287,165 +286,8 @@ export default function EpisodeDetailPage() {
         <div className="rounded-lg border border-gray-800 p-3 text-sm text-gray-300">
           Dismissed — {dismissReasonLabel(episode.confirmation?.dismiss_reason)}
         </div>
-      ) : episode.state === "confirmed" && episode.confirmation ? (
-        <div className="space-y-3">
-          {episode.confirmation.final_items.map((fi, i) => (
-            <div key={i} className="rounded-lg border border-gray-800 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-medium">{fi.dish_name}</span>
-                {fi.source === "user" && (
-                  <span className="rounded-full bg-blue-900 px-2 py-0.5 text-xs text-blue-300">
-                    you added
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-gray-400">
-                {Math.round(fi.consumed_fraction * 100)}% ·{" "}
-                {Math.round(fi.nutrition_consumed.calories)} cal
-              </p>
-            </div>
-          ))}
-          {episode.confirmation.removed_item_indexes.length > 0 && (
-            <div className="space-y-1">
-              <p className="text-xs text-gray-500">Removed</p>
-              {episode.confirmation.removed_item_indexes.map((idx) => {
-                const cartItem = cartByIndex.get(idx);
-                if (!cartItem) return null;
-                return (
-                  <p key={idx} className="text-sm text-gray-500 line-through">
-                    {cartItem.dish_name}
-                  </p>
-                );
-              })}
-            </div>
-          )}
-        </div>
       ) : (
-        <div className="space-y-3">
-          {items.map((item) => {
-            const cartItem = cartByIndex.get(item.index);
-            if (!cartItem) return null;
-            const modelHint = `model: ${Math.round(cartItem.consumed_fraction * 100)}%`;
-            const consumedCalories = Math.round(
-              cartItem.nutrition_full_portion.calories * item.consumed_fraction
-            );
-            const displayName = item.dish_name || cartItem.dish_name;
-            const nameIsEmpty = item.keep && item.dish_name.trim().length === 0;
-            return (
-              <div
-                key={item.index}
-                className={`rounded-lg border border-gray-800 p-3 ${
-                  !item.keep ? "opacity-50" : ""
-                }`}
-              >
-                <div className="flex items-start gap-3">
-                  <input
-                    type="checkbox"
-                    checked={item.keep}
-                    disabled={readOnly}
-                    onChange={(e) => updateItem(item.index, { keep: e.target.checked })}
-                    aria-label={`Keep ${displayName}`}
-                    className="mt-1.5"
-                  />
-                  <div className="flex-1 space-y-1">
-                    <input
-                      type="text"
-                      value={item.dish_name}
-                      disabled={readOnly}
-                      onChange={(e) => updateItem(item.index, { dish_name: e.target.value })}
-                      aria-label={`Dish name for item ${item.index + 1}`}
-                      className={`w-full rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm ${
-                        !item.keep ? "line-through" : ""
-                      }`}
-                    />
-                    {nameIsEmpty && (
-                      <p className="text-xs text-red-400">Dish name can&apos;t be empty</p>
-                    )}
-                    <p className="text-xs text-gray-500">
-                      {[cartItem.brand, cartItem.portion_size_start].filter(Boolean).join(" · ")}
-                    </p>
-                    <div className="flex items-center gap-2">
-                      <select
-                        value={item.consumed_fraction}
-                        disabled={readOnly}
-                        onChange={(e) =>
-                          updateItem(item.index, { consumed_fraction: Number(e.target.value) })
-                        }
-                        aria-label={`Amount eaten of ${displayName}`}
-                        className="rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm"
-                      >
-                        {FRACTION_OPTIONS.map((f) => (
-                          <option key={f} value={f}>
-                            {Math.round(f * 100)}%
-                          </option>
-                        ))}
-                      </select>
-                      <span className="text-xs text-gray-500">{modelHint}</span>
-                    </div>
-                    <p className="text-xs text-gray-400">{consumedCalories} cal</p>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {!readOnly && (
-        <div className="space-y-3">
-          {added.map((row, idx) => (
-            <div key={idx} className="rounded-lg border border-gray-800 p-3">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    placeholder="Dish name"
-                    value={row.dish_name}
-                    onChange={(e) => updateAdded(idx, { dish_name: e.target.value })}
-                    aria-label="Added item name"
-                    className="w-full rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm"
-                  />
-                  <button
-                    onClick={() => removeAdded(idx)}
-                    className="text-xs text-gray-500 hover:text-red-400"
-                  >
-                    Remove
-                  </button>
-                </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={row.consumed_fraction}
-                    onChange={(e) =>
-                      updateAdded(idx, { consumed_fraction: Number(e.target.value) })
-                    }
-                    aria-label="Amount eaten of added item"
-                    className="rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm"
-                  >
-                    {FRACTION_OPTIONS.map((f) => (
-                      <option key={f} value={f}>
-                        {Math.round(f * 100)}%
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="number"
-                    placeholder="calories (optional)"
-                    value={row.calories}
-                    onChange={(e) => updateAdded(idx, { calories: e.target.value })}
-                    aria-label="Calories of added item"
-                    className="w-36 rounded border border-gray-800 bg-gray-900 px-2 py-1 text-sm"
-                  />
-                </div>
-              </div>
-            </div>
-          ))}
-          <button
-            onClick={addBlankItem}
-            className="w-full rounded border border-dashed border-gray-700 py-2 text-sm text-gray-300 hover:bg-gray-900"
-          >
-            + Add item I ate
-          </button>
-        </div>
+        <CartEditor rows={rows} onChange={setRows} readOnly={!editable} />
       )}
 
       {episode.state === "open" && (
@@ -474,7 +316,7 @@ export default function EpisodeDetailPage() {
 
       {submitError && <p className="text-sm text-red-400">{submitError}</p>}
 
-      {(canConfirm || canDismiss) && (
+      {canDismiss && (
         <div className="fixed inset-x-0 bottom-0 border-t border-gray-800 bg-gray-950 p-4">
           <div className="mx-auto max-w-md space-y-2">
             {episode.state === "closed" && (
@@ -482,13 +324,13 @@ export default function EpisodeDetailPage() {
                 Analysis pending — you can dismiss if you weren&apos;t eating.
               </p>
             )}
-            {canConfirm && (
+            {editable && (
               <button
                 onClick={handleConfirm}
-                disabled={submitting || confirmCount === 0 || hasEmptyKeptName}
+                disabled={submitting || !cartIsValid(rows)}
                 className="w-full rounded bg-white py-2 text-sm font-medium text-black disabled:opacity-50"
               >
-                Confirm {confirmCount} items
+                {episode.state === "confirmed" ? "Save" : "Confirm"} {confirmCount} items
               </button>
             )}
             <div className="flex items-center gap-2">
