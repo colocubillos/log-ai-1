@@ -6,8 +6,11 @@ foreign or unknown episode is indistinguishable from a missing one (404).
 State transitions are conditional updates mirroring app.services.episodes:
 an update that matches no row means another request got there first (409).
 
-Confirmation writes one episode_confirmations row whose `final_items` is the
-labeled example the eval harness consumes (see the B4 brief for its shape):
+A finished episode auto-logs its meal (services.episodes.finalize_episode);
+confirm is the optional review that replaces that meal's items and may be
+repeated, and dismiss soft-deletes it. Only confirm/dismiss write the one
+episode_confirmations row per episode, whose `final_items` is the labeled
+example the eval harness consumes (see the B4 brief for its shape):
 model items keep their cart `index`, carry `model_consumed_fraction` so an
 override is measurable, and user-added items have `index: null`.
 """
@@ -17,13 +20,12 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query
-from postgrest.exceptions import APIError
 
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.core.security import get_current_user
 from app.core.supabase import get_supabase_client
-from app.models.enums import EpisodeState, MealSource, MealState
+from app.models.enums import EpisodeState
 from app.models.schemas import (
     EpisodeAnalysisSummary,
     EpisodeCartItem,
@@ -39,9 +41,6 @@ from app.services.episode_analysis import derive_consumed, snap_fraction
 from app.services.episodes import (
     ANALYSES_TABLE,
     EPISODES_TABLE,
-    PHOTOS_TABLE,
-    _is_unique_violation,
-    _parse_ts,
     _sampled_photo_rows,
     close_episode,
     close_stale_episodes,
@@ -49,17 +48,17 @@ from app.services.episodes import (
 )
 from app.services.meal_state import (
     NUTRITION_FIELDS,
-    _insert_meal_item,
-    _recalculate_meal_totals,
+    episode_item_payload,
+    log_episode_meal,
+    refresh_daily_quietly,
+    soft_delete_meal,
 )
-from app.services.nutrition import refresh_daily
 from app.utils.storage import MEAL_PHOTOS_BUCKET
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/episodes", tags=["episodes"])
 
 CONFIRMATIONS_TABLE = "episode_confirmations"
-MEALS_TABLE = "meals"
 SIGNED_URL_TTL_SECONDS = 3600
 
 SOURCE_MODEL = "model"
@@ -442,74 +441,37 @@ def _build_final_items(body: EpisodeConfirmRequest, model_items: list[dict]) -> 
 
 
 def _meal_item_payload(final: dict, model_items: list[dict]) -> dict:
-    """Map one final_items entry onto the per-frame analysis dict shape that
-    meal_state._insert_meal_item expects."""
-    payload = {
+    """Map one final_items entry onto the dict meal_state._insert_meal_item
+    expects."""
+    if final["source"] == SOURCE_MODEL:
+        return episode_item_payload({
+            **model_items[final["index"]],
+            "dish_name": final["dish_name"],
+            "consumed_fraction": final["consumed_fraction"],
+            "nutrition_consumed": final["nutrition_consumed"],
+        })
+    return {
         "dish_name": final["dish_name"],
         "brand": final.get("brand"),
         "portion_eaten_percent": int(round(float(final["consumed_fraction"]) * 100)),
         **{field: int(final["nutrition_consumed"].get(field, 0)) for field in NUTRITION_FIELDS},
         "detection_method": final["detection_method"],
+        "portion_size": DETECTION_MANUAL,
+        "is_liquid": False,
+        "confidence_percent": 100,
     }
-    if final["source"] == SOURCE_MODEL:
-        src = model_items[final["index"]]
-        payload.update({
-            "portion_size": str(src.get("portion_size_start") or ""),
-            "is_liquid": bool(src.get("is_liquid", False)),
-            "confidence_percent": int(round(float(src.get("consumed_confidence") or 0.0) * 100)),
-        })
-    else:
-        payload.update({
-            "portion_size": DETECTION_MANUAL,
-            "is_liquid": False,
-            "confidence_percent": 100,
-        })
-    return payload
 
 
-def _insert_confirmation(sb, row: dict) -> str | None:
-    """Insert the confirmation row and return its id.
-
-    episode_confirmations is unique per episode, so a second confirm or
-    dismiss racing the first surfaces here as a conflict, not a 500."""
-    try:
-        res = sb.table(CONFIRMATIONS_TABLE).insert(row).execute()
-    except APIError as e:
-        if _is_unique_violation(e):
-            raise AppException(409, "Episode already confirmed") from e
-        raise
-    rows = res.data if res is not None else None
-    return str(rows[0]["id"]) if rows and rows[0].get("id") is not None else None
+def _upsert_confirmation(sb, row: dict) -> None:
+    """One row per episode (unique on episode_id): a re-confirm or a later
+    dismissal overwrites the wearer's previous answer."""
+    sb.table(CONFIRMATIONS_TABLE).upsert(
+        {"dismiss_reason": None, **row, "confirmed_at": _now().isoformat()},
+        on_conflict="episode_id",
+    ).execute()
 
 
-def _soft_delete_meal(sb, meal_id: str) -> None:
-    sb.table(MEALS_TABLE).update({"deleted_at": _now().isoformat()}).eq("id", meal_id).execute()
-
-
-def _roll_back_confirmation(sb, episode_id: str, confirmation_id: str | None, meal_id: str | None, exc: Exception) -> None:
-    """Compensate for a failure after the confirmation row was inserted.
-
-    The row is the concurrency claim, so leaving it behind would make every
-    retry hit the unique constraint (409) while the episode stays analyzed.
-    Remove it (and soft-delete a meal created in this call) so the wearer
-    can simply retry. Only the exception type and the episode id are
-    logged; a failed compensating write is logged too and never masks the
-    original error."""
-    logger.warning("Episode %s: %s after confirmation insert; rolling back", episode_id, type(exc).__name__)
-    if meal_id is not None:
-        try:
-            _soft_delete_meal(sb, meal_id)
-        except Exception as cleanup:  # noqa: BLE001
-            logger.error("Episode %s: meal rollback failed: %s", episode_id, type(cleanup).__name__)
-    try:
-        query = sb.table(CONFIRMATIONS_TABLE).delete()
-        if confirmation_id is not None:
-            query = query.eq("id", confirmation_id)
-        else:
-            query = query.eq("episode_id", episode_id)
-        query.execute()
-    except Exception as cleanup:  # noqa: BLE001
-        logger.error("Episode %s: confirmation rollback failed: %s", episode_id, type(cleanup).__name__)
+CONFIRMABLE_STATES = (EpisodeState.ANALYZED, EpisodeState.CONFIRMED)
 
 
 @router.post("/{episode_id}/confirm")
@@ -518,10 +480,14 @@ def confirm_episode(
     body: EpisodeConfirmRequest,
     user: dict = Depends(get_current_user),
 ):
+    """Review/edit: write the wearer's cart onto the episode's meal (replacing
+    the auto-logged items, or creating the meal if auto-log didn't) and
+    record the confirmation. Allowed again on a confirmed episode, so a meal
+    can be edited later without duplicating it."""
     sb = get_supabase_client()
     eid = str(episode_id)
     episode = _load_owned_episode(sb, eid, user["id"])
-    if episode.get("state") != EpisodeState.ANALYZED:
+    if episode.get("state") not in CONFIRMABLE_STATES:
         raise AppException(409, "Episode is not in a confirmable state")
 
     primary_id = episode.get("primary_analysis_id")
@@ -538,7 +504,24 @@ def confirm_episode(
         # episode with an empty cart would be truth "wearer ate, no items".
         raise AppException(422, "Nothing to confirm — dismiss instead")
 
-    confirmation_id = _insert_confirmation(sb, {
+    meal_id = log_episode_meal(episode, [_meal_item_payload(final, model_items) for final in final_items])
+    if meal_id is None:
+        raise AppException(409, "Episode is not in a confirmable state")
+
+    res = (
+        sb.table(EPISODES_TABLE)
+        .update({"state": EpisodeState.CONFIRMED})
+        .eq("id", eid)
+        .in_("state", [str(s) for s in CONFIRMABLE_STATES])
+        .execute()
+    )
+    if not (res.data if res is not None else None):
+        # Dismissed while we wrote; the dismissal soft-deletes the meal.
+        raise AppException(409, "Episode is not in a confirmable state")
+
+    # Written last, once the episode is really confirmed, so a lost race can
+    # never overwrite a dismissal's ground-truth row.
+    _upsert_confirmation(sb, {
         "episode_id": eid,
         "user_id": user["id"],
         "analysis_id": str(primary_id),
@@ -546,56 +529,10 @@ def confirm_episode(
         "removed_item_indexes": removed,
         "adjusted": adjusted,
     })
-
-    # Everything after the claim is compensated on failure (see
-    # _roll_back_confirmation) so a transient DB error never bricks the
-    # episode in `analyzed` with a confirmation row already present.
-    meal_id: str | None = None
-    try:
-        opened_at = episode.get("opened_at")
-        meal = sb.table(MEALS_TABLE).insert({
-            "user_id": user["id"],
-            "state": MealState.CLOSED,
-            "source": episode.get("source") or MealSource.NECKLACE,
-            "started_at": opened_at,
-            "closed_at": episode.get("closed_at") or episode.get("last_food_at") or opened_at,
-        }).execute()
-        meal_id = str(meal.data[0]["id"])
-        for final in final_items:
-            _insert_meal_item(meal_id, _meal_item_payload(final, model_items))
-        _recalculate_meal_totals(meal_id)
-
-        res = (
-            sb.table(EPISODES_TABLE)
-            .update({"state": EpisodeState.CONFIRMED, "meal_id": meal_id})
-            .eq("id", eid)
-            .eq("state", EpisodeState.ANALYZED)
-            .execute()
-        )
-        transitioned = bool(res.data) if res is not None else False
-        if transitioned and meal_id is not None:
-            # Link photos only once the episode is really confirmed, so a
-            # lost race never leaves photos pointing at a soft-deleted meal.
-            sb.table(PHOTOS_TABLE).update({"meal_id": meal_id}).eq("episode_id", eid).execute()
-    except Exception as e:  # noqa: BLE001 - compensate, then let the 500 handler answer
-        _roll_back_confirmation(sb, eid, confirmation_id, meal_id, e)
-        raise
-
-    if not transitioned:
-        if meal_id is not None:
-            # Don't leave a phantom meal in /meals/today for a lost race.
-            _soft_delete_meal(sb, meal_id)
-        raise AppException(409, "Episode is not in a confirmable state")
-
-    try:
-        refresh_daily(user["id"], _parse_ts(episode["opened_at"]).date())
-    except Exception as e:  # noqa: BLE001 - never fail the confirm on the aggregate
-        logger.warning("nutrition_daily refresh failed after episode confirm: %s", type(e).__name__)
-
     return {"status": "confirmed", "meal_id": meal_id, "kept": len(final_items)}
 
 
-DISMISSABLE_STATES = (EpisodeState.ANALYZED, EpisodeState.CLOSED)
+DISMISSABLE_STATES = (EpisodeState.ANALYZED, EpisodeState.CLOSED, EpisodeState.CONFIRMED)
 
 
 @router.post("/{episode_id}/dismiss")
@@ -604,6 +541,8 @@ def dismiss_episode(
     body: EpisodeDismissRequest,
     user: dict = Depends(get_current_user),
 ):
+    """Not a meal: move the episode to dismissed, soft-delete the meal it
+    auto-logged (or a confirmed one) and refresh that day's totals."""
     sb = get_supabase_client()
     eid = str(episode_id)
     episode = _load_owned_episode(sb, eid, user["id"])
@@ -614,7 +553,26 @@ def dismiss_episode(
     analysis = _load_analyses_by_id(sb, [str(primary_id)]).get(str(primary_id)) if primary_id else None
     model_items = _parsed_items(analysis)
 
-    confirmation_id = _insert_confirmation(sb, {
+    # A `closed` episode may become `analyzed` while the wearer is dismissing
+    # it; either way the dismissal wins, finalize's conditional updates then
+    # no-op, and a racing auto-log's link fails and soft-deletes its meal.
+    res = (
+        sb.table(EPISODES_TABLE)
+        .update({"state": EpisodeState.DISMISSED})
+        .eq("id", eid)
+        .in_("state", [str(s) for s in DISMISSABLE_STATES])
+        .execute()
+    )
+    rows = res.data if res is not None else None
+    if not rows:
+        raise AppException(409, "Episode is not in a dismissable state")
+
+    meal_id = rows[0].get("meal_id") or episode.get("meal_id")
+    if meal_id:
+        soft_delete_meal(str(meal_id))
+        refresh_daily_quietly(user["id"], episode["opened_at"])
+
+    _upsert_confirmation(sb, {
         "episode_id": eid,
         "user_id": user["id"],
         "analysis_id": str(primary_id) if primary_id else None,
@@ -623,23 +581,6 @@ def dismiss_episode(
         "adjusted": True,
         "dismiss_reason": str(body.reason),
     })
-
-    # A `closed` episode may become `analyzed` while the wearer is dismissing
-    # it; either way the dismissal wins, and finalize's own conditional
-    # updates then no-op.
-    try:
-        res = (
-            sb.table(EPISODES_TABLE)
-            .update({"state": EpisodeState.DISMISSED})
-            .eq("id", eid)
-            .in_("state", [str(s) for s in DISMISSABLE_STATES])
-            .execute()
-        )
-    except Exception as e:  # noqa: BLE001 - compensate, then let the 500 handler answer
-        _roll_back_confirmation(sb, eid, confirmation_id, None, e)
-        raise
-    if not (res.data if res is not None else None):
-        raise AppException(409, "Episode is not in a dismissable state")
     return {"status": "dismissed"}
 
 
