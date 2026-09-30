@@ -74,7 +74,9 @@ def sb():
     client = MagicMock()
     client.table.side_effect = lambda name: tables[name]
     bucket = client.storage.from_.return_value
+    # Auto-log is covered against the recording fake in test_routers_episodes.
     with patch("app.services.episodes.get_supabase_client", return_value=client), \
+            patch("app.services.episodes.log_episode_meal", return_value=None), \
             patch.object(settings, "analysis_providers", "openai,gemini"):
         yield SimpleNamespace(
             client=client, episodes=episodes_tbl, photos=photos_tbl, analyses=analyses_tbl, storage=bucket

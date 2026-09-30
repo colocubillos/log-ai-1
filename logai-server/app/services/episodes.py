@@ -34,6 +34,7 @@ from app.services.episode_analysis import (
     analyze_all,
     model_for,
 )
+from app.services.meal_state import episode_item_payload, log_episode_meal
 from app.utils.storage import MEAL_PHOTOS_BUCKET
 
 logger = logging.getLogger(__name__)
@@ -541,7 +542,22 @@ def finalize_episode(
         "Episode %s analyzed via %s: wearer_eating=%s (%.2f), %d item(s)",
         episode_id, primary, verdict.wearer_eating, verdict.wearer_confidence, len(verdict.items),
     )
-    return res.data[0]
+    analyzed = res.data[0]
+
+    # Auto-log: the meal counts now, without waiting for Confirm. Confirm is
+    # an optional review that replaces these items. It never writes
+    # episode_confirmations, so eval ground truth stays human-only. A failure
+    # leaves the episode analyzed with no meal; a manual confirm creates it.
+    items = verdict.parsed()["items"]
+    if verdict.wearer_eating and items:
+        try:
+            meal_id = log_episode_meal(analyzed, [episode_item_payload(item) for item in items])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Episode %s: auto-log failed: %s", episode_id, type(e).__name__)
+        else:
+            if meal_id is not None:
+                analyzed = {**analyzed, "meal_id": meal_id}
+    return analyzed
 
 
 def close_stale_episodes(now: datetime) -> dict[str, list[str]]:
