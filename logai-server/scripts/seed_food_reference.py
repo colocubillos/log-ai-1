@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import time
 import urllib.request
 import zipfile
 from collections import defaultdict
@@ -31,7 +32,7 @@ DATASETS = {
 CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache" / "usda"
 EMBED_MODEL = "text-embedding-3-small"
 EMBED_DIMS = 512
-BATCH = 500  # rows per embeddings call and per upsert
+BATCH = 200  # rows per embeddings call and per upsert; 500 broke the pipe on the REST upsert
 
 # FNDDS food_nutrient.csv keys nutrients by the legacy nutrient_nbr (208),
 # SR Legacy by nutrient.id (1008); accept both. Water is grams == ml.
@@ -146,7 +147,15 @@ def main() -> None:
             texts = [f"{r['brand']} {r['name']}" if r["brand"] else r["name"] for r in batch]
             for r, vec in zip(batch, embed(oa, texts)):
                 r["embedding"] = vec
-            sb.table("food_reference").upsert(batch, on_conflict="source,source_id").execute()
+            for attempt in range(3):  # the REST connection drops now and then; the upsert is idempotent
+                try:
+                    sb.table("food_reference").upsert(batch, on_conflict="source,source_id").execute()
+                    break
+                except Exception as e:  # noqa: BLE001
+                    if attempt == 2:
+                        raise
+                    print(f"  upsert retry after {type(e).__name__}")
+                    time.sleep(2 * (attempt + 1))
             print(f"  {min(i + BATCH, len(todo))}/{len(todo)}")
 
 
