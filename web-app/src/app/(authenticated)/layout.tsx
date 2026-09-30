@@ -19,7 +19,6 @@ export default async function AuthenticatedLayout({ children }: { children: Reac
           <Link href="/episodes" className="hover:text-white">Episodes</Link>
           <Link href="/capture" className="hover:text-white">Capture</Link>
           <Link href="/dashboard" className="hover:text-white">Dashboard</Link>
-          <Link href="/meals" className="hover:text-white">Meals</Link>
           <Link href="/history" className="hover:text-white">History</Link>
           <SignOutButton />
         </div>
