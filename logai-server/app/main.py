@@ -1,4 +1,7 @@
+import asyncio
+import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.exceptions import (
@@ -10,12 +13,28 @@ from app.core.exceptions import (
 from app.core.logging import setup_logging
 from app.routers import episodes, profiles, uploads, meals, nutrition
 from app.middleware.audit import AuditMiddleware
+from app.services.episodes import sweep_stale_episodes
+
+SWEEP_SECONDS = 600
+
+
+async def _sweep_forever():
+    # ponytail: one loop per process; finalize's attempt claim keeps a second
+    # replica from double-analyzing. Move to a Railway cron if we scale out.
+    while True:
+        await asyncio.sleep(SWEEP_SECONDS)
+        try:
+            await asyncio.to_thread(sweep_stale_episodes, datetime.now(timezone.utc))
+        except Exception as e:
+            logging.getLogger(__name__).warning("Stale-episode sweep failed: %s", type(e).__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging()
+    sweep = asyncio.create_task(_sweep_forever())
     yield
+    sweep.cancel()
 
 
 app = FastAPI(

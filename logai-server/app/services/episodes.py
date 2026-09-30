@@ -602,6 +602,20 @@ def close_stale_episodes(now: datetime) -> dict[str, list[str]]:
     return {"closed": closed, "retry": retry}
 
 
+def sweep_stale_episodes(now: datetime) -> None:
+    """One in-process cron tick (see app.main): close stale episodes and
+    finalize them. It doubles as the Supabase keep-alive, because GitHub only
+    runs scheduled workflows from the default branch, so the close-stale
+    workflow on `staging` never fired and the free project paused. One bad
+    episode must not stop the rest of the sweep."""
+    result = close_stale_episodes(now)
+    for episode_id in result["closed"] + result["retry"]:
+        try:
+            finalize_episode(episode_id)
+        except Exception as e:
+            logger.warning("Episode %s: sweep finalize failed: %s", episode_id, type(e).__name__)
+
+
 def _touched_since(row: dict, moment: datetime) -> bool:
     """True when the row's updated_at is strictly after `moment` (a row last
     touched exactly one window ago is stale, mirroring is_idle). A row with
