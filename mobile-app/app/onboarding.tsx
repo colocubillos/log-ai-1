@@ -42,23 +42,9 @@ const GOAL_OPTIONS: { value: Goal; label: string; subtitle: string; emoji: strin
   { value: 'improve_health', label: 'Improve health', subtitle: 'Balanced nutrition, no deficit', emoji: '🌿' },
 ];
 
-const STEP_COUNT = 8;
-
-const HINTS = [
-  'We will use it to greet you.',
-  'Age helps us estimate how much energy you burn.',
-  'Pick the unit you prefer, we convert for you.',
-  'Pick the unit you prefer, we convert for you.',
-  'Used only for your calorie estimate.',
-  'How much do you move in a typical week?',
-  'We tune your targets to this.',
-  'Here is where we will start. You can change it later.',
-];
-
 export default function Onboarding() {
   const router = useRouter();
   const { user, updateProfile } = useAuth();
-  const [step, setStep] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -116,38 +102,15 @@ export default function Onboarding() {
     setHeightUnit(unit);
   };
 
-  const canContinue = (): boolean => {
-    switch (step) {
-      case 0:
-        return name.trim().length > 0;
-      case 1:
-        return !!ageNum && ageNum > 0 && ageNum < 120;
-      case 2:
-        return !!weightKg && weightKg > 0;
-      case 3:
-        return !!heightCm && heightCm > 0;
-      case 4:
-        return !!sex;
-      case 5:
-        return !!activityLevel;
-      case 6:
-        return !!goal;
-      default:
-        return true;
-    }
-  };
+  const ready = !!goals && ageNum > 0 && ageNum < 120;
 
-  const next = async () => {
-    if (step < STEP_COUNT - 1) {
-      setStep(step + 1);
-      return;
-    }
-    if (!sex || !activityLevel || !goal || !weightKg || !heightCm || !ageNum) return;
+  const save = async () => {
+    if (!ready || !sex || !activityLevel || !goal) return;
     setError(null);
     setSubmitting(true);
     try {
       await updateProfile({
-        display_name: name.trim(),
+        display_name: name.trim() || undefined,
         age: Math.round(ageNum),
         weight_kg: weightKg,
         height_cm: heightCm,
@@ -163,35 +126,25 @@ export default function Onboarding() {
     }
   };
 
-  const back = () => {
-    if (step === 0) return;
-    setStep(step - 1);
-  };
-
   return (
     <SafeAreaView style={styles.safe}>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <View style={styles.column}>
-        <View style={styles.progressTrack}>
-          <View style={[styles.progressFill, { width: `${((step + 1) / STEP_COUNT) * 100}%` }]} />
-        </View>
-
         <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-          {step === 0 && (
-            <Step index={step} title="What's your name?">
+          <View style={styles.column}>
+            <Text style={styles.eyebrow}>Set up</Text>
+            <Text style={styles.title}>Let's personalise log.ai</Text>
+            <Text style={styles.hint}>One minute. We use this to work out your daily targets.</Text>
+
+            <Section title="About you">
+              <Text style={styles.label}>Name (optional)</Text>
               <TextInput
                 style={styles.input}
                 value={name}
                 onChangeText={setName}
                 placeholder="Your name"
                 placeholderTextColor="#aaa"
-                autoFocus
               />
-            </Step>
-          )}
-
-          {step === 1 && (
-            <Step index={step} title="How old are you?">
+              <Text style={[styles.label, styles.gap]}>Age</Text>
               <TextInput
                 style={styles.input}
                 value={age}
@@ -199,13 +152,20 @@ export default function Onboarding() {
                 placeholder="Age"
                 placeholderTextColor="#aaa"
                 keyboardType="number-pad"
-                autoFocus
               />
-            </Step>
-          )}
+              <Text style={[styles.label, styles.gap]}>Sex</Text>
+              <OptionPicker
+                options={[
+                  { value: 'female', label: 'Female', emoji: '♀️' },
+                  { value: 'male', label: 'Male', emoji: '♂️' },
+                ]}
+                value={sex}
+                onChange={setSex}
+              />
+            </Section>
 
-          {step === 2 && (
-            <Step index={step} title="What's your weight?">
+            <Section title="Body">
+              <Text style={styles.label}>Weight</Text>
               <UnitToggle
                 options={[
                   { value: 'kg', label: 'kg' },
@@ -215,18 +175,14 @@ export default function Onboarding() {
                 onChange={onWeightUnitChange}
               />
               <TextInput
-                style={[styles.input, { marginTop: 16 }]}
+                style={[styles.input, { marginTop: 12 }]}
                 value={weightUnit === 'kg' ? weightKgInput : weightLbsInput}
                 onChangeText={weightUnit === 'kg' ? setWeightKgInput : setWeightLbsInput}
                 placeholder={weightUnit === 'kg' ? 'Weight in kg' : 'Weight in lbs'}
                 placeholderTextColor="#aaa"
                 keyboardType="decimal-pad"
               />
-            </Step>
-          )}
-
-          {step === 3 && (
-            <Step index={step} title="What's your height?">
+              <Text style={[styles.label, styles.gap]}>Height</Text>
               <UnitToggle
                 options={[
                   { value: 'cm', label: 'cm' },
@@ -237,7 +193,7 @@ export default function Onboarding() {
               />
               {heightUnit === 'cm' ? (
                 <TextInput
-                  style={[styles.input, { marginTop: 16 }]}
+                  style={[styles.input, { marginTop: 12 }]}
                   value={heightCmInput}
                   onChangeText={setHeightCmInput}
                   placeholder="Height in cm"
@@ -264,85 +220,52 @@ export default function Onboarding() {
                   />
                 </View>
               )}
-            </Step>
-          )}
+            </Section>
 
-          {step === 4 && (
-            <Step index={step} title="Sex">
-              <OptionPicker
-                options={[
-                  { value: 'female', label: 'Female', emoji: '♀️' },
-                  { value: 'male', label: 'Male', emoji: '♂️' },
-                ]}
-                value={sex}
-                onChange={setSex}
-              />
-            </Step>
-          )}
-
-          {step === 5 && (
-            <Step index={step} title="Activity level">
+            <Section title="Activity level">
               <OptionPicker options={ACTIVITY_OPTIONS} value={activityLevel} onChange={setActivityLevel} />
-            </Step>
-          )}
+            </Section>
 
-          {step === 6 && (
-            <Step index={step} title="What's your goal?">
+            <Section title="Your goal">
               <OptionPicker options={GOAL_OPTIONS} value={goal} onChange={setGoal} />
-            </Step>
-          )}
-
-          {step === 7 && goals && (
-            <Step index={step} title="🎯 Your personalized targets">
-              <View style={styles.summaryCard}>
-                <SummaryRow label="🔥 Daily calories" value={`${goals.calorieGoal} cal`} />
-                <SummaryRow label="🥩 Protein" value={`${goals.proteinGoalG} g`} />
-                <SummaryRow label="🌾 Carbs" value={`${goals.carbsGoalG} g`} />
-                <SummaryRow label="🥑 Fats" value={`${goals.fatsGoalG} g`} />
-                <SummaryRow label="⚙️ BMR" value={`${goals.bmr} cal`} />
-                <SummaryRow label="⚡ TDEE" value={`${goals.tdee} cal`} />
-              </View>
-              <Text style={styles.summaryNote}>
-                A quick preview using the Mifflin-St Jeor formula — our AI fine-tunes these for
-                your exact goal once you save.
-              </Text>
-              {error && <Text style={styles.errorText}>{error}</Text>}
-            </Step>
-          )}
+            </Section>
+          </View>
         </ScrollView>
 
-        <View style={styles.footer}>
-          {step > 0 && <PrimaryButton label="Back" variant="outline" onPress={back} style={{ flex: 1 }} />}
-          <PrimaryButton
-            label={step === STEP_COUNT - 1 ? "Let's go 🚀" : 'Next'}
-            onPress={next}
-            disabled={!canContinue()}
-            loading={submitting}
-            style={{ flex: 1 }}
-          />
-        </View>
+        <View style={styles.footerBar}>
+          <View style={styles.footerInner}>
+            <View style={{ flex: 1 }}>
+              {goals ? (
+                <>
+                  <Text style={styles.previewMain}>{goals.calorieGoal} cal / day</Text>
+                  <Text style={styles.previewSub}>
+                    P {goals.proteinGoalG} g · C {goals.carbsGoalG} g · F {goals.fatsGoalG} g
+                  </Text>
+                </>
+              ) : (
+                <Text style={styles.previewSub}>Fill in the details to see your daily targets</Text>
+              )}
+              {error && <Text style={styles.errorText}>{error}</Text>}
+            </View>
+            <PrimaryButton
+              label="Save and start"
+              onPress={save}
+              disabled={!ready}
+              loading={submitting}
+              style={{ minWidth: 160 }}
+            />
+          </View>
         </View>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
 
-function Step({ index, title, children }: { index: number; title: string; children: React.ReactNode }) {
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <View>
-      <Text style={styles.eyebrow}>{`Step ${index + 1} of ${STEP_COUNT}`}</Text>
-      <Text style={styles.title}>{title}</Text>
-      <Text style={styles.hint}>{HINTS[index]}</Text>
+    <View style={styles.section}>
+      <Text style={styles.sectionTitle}>{title}</Text>
       {children}
-    </View>
-  );
-}
-
-function SummaryRow({ label, value }: { label: string; value: string }) {
-  return (
-    <View style={styles.summaryRow}>
-      <Text style={styles.summaryLabel}>{label}</Text>
-      <Text style={styles.summaryValue}>{value}</Text>
     </View>
   );
 }
@@ -352,24 +275,10 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: COLORS.background,
   },
-  progressTrack: {
-    height: 4,
-    backgroundColor: COLORS.track,
-    marginHorizontal: 24,
-    marginTop: 8,
-    borderRadius: 2,
-  },
-  progressFill: {
-    height: 4,
-    backgroundColor: COLORS.accent,
-    borderRadius: 2,
-  },
   content: {
-    flexGrow: 1,
-    padding: 24,
-    justifyContent: 'center',
+    padding: SPACE.lg,
   },
-  column: { flex: 1, width: '100%', maxWidth: 480, alignSelf: 'center' },
+  column: { width: '100%', maxWidth: 480, alignSelf: 'center' },
   eyebrow: { ...TYPE.label, color: COLORS.accent, textTransform: 'uppercase', letterSpacing: 1.2 },
   title: { ...TYPE.h1, color: COLORS.text, marginTop: SPACE.xs },
   hint: { ...TYPE.body, color: COLORS.textMuted, marginTop: SPACE.sm, marginBottom: SPACE.lg },
@@ -392,42 +301,33 @@ const styles = StyleSheet.create({
   rowInput: {
     flex: 1,
   },
-  summaryCard: {
-    backgroundColor: COLORS.card,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: RADIUS.lg,
-    padding: SPACE.lg,
-    gap: 14,
-  },
-  summaryRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-  },
-  summaryLabel: {
-    color: COLORS.textMuted,
-    fontSize: 15,
-  },
-  summaryValue: {
-    color: COLORS.text,
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  summaryNote: {
-    color: COLORS.textMuted,
-    fontSize: 13,
-    marginTop: 16,
-    textAlign: 'center',
-  },
   errorText: {
     color: COLORS.danger,
     fontSize: 13,
     marginTop: 12,
     textAlign: 'center',
   },
-  footer: {
-    flexDirection: 'row',
-    gap: 12,
-    padding: 24,
+  label: { ...TYPE.label, color: COLORS.text, marginBottom: 6 },
+  gap: { marginTop: SPACE.md },
+  section: {
+    backgroundColor: COLORS.background,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.lg,
+    padding: SPACE.lg,
+    marginBottom: SPACE.md,
   },
+  sectionTitle: { ...TYPE.h2, color: COLORS.text, marginBottom: SPACE.md },
+  footerBar: { borderTopWidth: 1, borderTopColor: COLORS.border, backgroundColor: COLORS.background },
+  footerInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACE.md,
+    padding: SPACE.md,
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
+  },
+  previewMain: { ...TYPE.h2, color: COLORS.text },
+  previewSub: { ...TYPE.caption, color: COLORS.textMuted },
 });
