@@ -1,5 +1,7 @@
 """Nutrition score calculation and daily aggregation."""
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from app.core.exceptions import AppException
 from app.core.supabase import get_supabase_client
 
 
@@ -46,22 +48,39 @@ def calculate_score(totals: dict, goals: dict) -> int:
     return max(0, min(100, int(score)))
 
 
-def aggregate_day(user_id: str, day: date) -> dict:
-    """Aggregate a user's non-deleted meals for one UTC calendar day
-    [day, day+1). Sums every meal_item's macro/micro fields; falls back to
-    the meal's own total_calories/protein_g/carbs_g/fat_g only when a meal
-    has no items (fiber/sugar/sodium have no meal-level fallback)."""
+def get_zone(tz: str) -> ZoneInfo:
+    """The IANA time zone named `tz` (e.g. Asia/Kolkata); 422 if unknown."""
+    try:
+        return ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        raise AppException(422, "Unknown time zone") from e
+
+
+def local_day_bounds(day: date, tz: str) -> tuple[str, str]:
+    """[start, end) of `day` in time zone `tz`, as UTC ISO strings."""
+    zone = get_zone(tz)
+    start = datetime.combine(day, time.min, zone)
+    end = datetime.combine(day + timedelta(days=1), time.min, zone)
+    return start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()
+
+
+def aggregate_day(user_id: str, day: date, tz: str = "UTC") -> dict:
+    """Aggregate a user's non-deleted meals for one calendar day [day, day+1)
+    in time zone `tz` (UTC unless given). Sums every meal_item's macro/micro
+    fields; falls back to the meal's own total_calories/protein_g/carbs_g/fat_g
+    only when a meal has no items (fiber/sugar/sodium have no meal-level
+    fallback). Drinking water sums only is_liquid items: solids carry water_ml
+    too (their moisture), which nobody drank."""
     sb = get_supabase_client()
-    start = day.isoformat()
-    end = (day + timedelta(days=1)).isoformat()
+    start, end = local_day_bounds(day, tz)
 
     result = (
         sb.table("meals")
         .select("*, meal_items(*)")
         .eq("user_id", user_id)
         .is_("deleted_at", "null")
-        .gte("started_at", f"{start}T00:00:00Z")
-        .lt("started_at", f"{end}T00:00:00Z")
+        .gte("started_at", start)
+        .lt("started_at", end)
         .execute()
     )
     meals = result.data or []
@@ -74,6 +93,8 @@ def aggregate_day(user_id: str, day: date) -> dict:
         "total_fiber_g": 0,
         "total_sugar_g": 0,
         "total_sodium_mg": 0,
+        "total_water_ml": 0,
+        "total_liquids": [],
     }
 
     for meal in meals:
@@ -87,6 +108,14 @@ def aggregate_day(user_id: str, day: date) -> dict:
                 totals["total_fiber_g"] += item.get("fiber_g", 0) or 0
                 totals["total_sugar_g"] += item.get("sugar_g", 0) or 0
                 totals["total_sodium_mg"] += item.get("sodium_mg", 0) or 0
+                if item.get("is_liquid"):
+                    water_ml = item.get("water_ml", 0) or 0
+                    totals["total_water_ml"] += water_ml
+                    totals["total_liquids"].append({
+                        "name": item.get("dish_name"),
+                        "water_ml": water_ml,
+                        "calories": item.get("calories", 0) or 0,
+                    })
         else:
             # No items recorded for this meal — fall back to the meal's own
             # macro totals. There is no meal-level fiber/sugar/sodium to

@@ -1,7 +1,6 @@
 import logging
 import uuid
-from datetime import date, datetime, time, timedelta, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, Query
 from app.core.exceptions import AppException
 from app.core.security import get_current_user
@@ -11,18 +10,24 @@ from app.models.enums import MealState
 from app.routers.episodes import _signed_urls
 from app.services.meal_state import _sanitize_analysis, refresh_daily_quietly, replace_meal_items
 from app.services.nutrition_lookup import ground_typed
-from app.services.nutrition import aggregate_day, refresh_daily
+from app.services.nutrition import aggregate_day, get_zone, local_day_bounds, refresh_daily
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/meals", tags=["meals"])
 
+WATER_GOAL_ML = 2000  # the same for everyone, as the Flask app had it
+
 
 @router.get("/today")
-def get_today(user: dict = Depends(get_current_user)):
+def get_today(
+    tz: str = Query(default="UTC", max_length=64),
+    user: dict = Depends(get_current_user),
+):
+    """Totals for today in the user's own time zone `tz` (IANA name), UTC if omitted."""
     sb = get_supabase_client()
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(get_zone(tz)).date()
 
-    totals = aggregate_day(user["id"], today)
+    totals = aggregate_day(user["id"], today, tz)
 
     profile = (
         sb.table("profiles")
@@ -31,6 +36,7 @@ def get_today(user: dict = Depends(get_current_user)):
         .maybe_single()
         .execute()
     )
+    goals = profile.data if profile else None
 
     return {
         "date": today.isoformat(),
@@ -38,20 +44,11 @@ def get_today(user: dict = Depends(get_current_user)):
         "total_protein_g": totals["total_protein_g"],
         "total_carbs_g": totals["total_carbs_g"],
         "total_fat_g": totals["total_fat_g"],
+        "total_water_ml": totals["total_water_ml"],
+        "total_liquids": totals["total_liquids"],
         "meals": totals["meals"],
-        "goals": profile.data if profile else None,
+        "goals": {**goals, "water_goal_ml": WATER_GOAL_ML} if goals else None,
     }
-
-
-def _local_day_bounds(day: date, tz: str) -> tuple[str, str]:
-    """[start, end) of `day` in time zone `tz`, as UTC ISO strings."""
-    try:
-        zone = ZoneInfo(tz)
-    except (ZoneInfoNotFoundError, ValueError) as e:
-        raise AppException(422, "Unknown time zone") from e
-    start = datetime.combine(day, time.min, zone)
-    end = datetime.combine(day + timedelta(days=1), time.min, zone)
-    return start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()
 
 
 @router.get("")
@@ -72,7 +69,7 @@ def get_meals(
         .is_("deleted_at", "null")
     )
     if day is not None:
-        start, end = _local_day_bounds(day, tz)
+        start, end = local_day_bounds(day, tz)
         query = query.gte("started_at", start).lt("started_at", end)
     result = query.order("started_at", desc=True).limit(100).execute()
     meals = list(result.data or [])

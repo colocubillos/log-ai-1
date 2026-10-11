@@ -8,7 +8,7 @@ patched at its import site so the router, the episode + meal_state +
 nutrition services and the audit middleware all see the same fake."""
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import jwt
@@ -1125,6 +1125,107 @@ def test_meals_by_local_day_embeds_episode(sb):
 def test_meals_unknown_tz_is_422(sb):
     response = client.get("/api/v1/meals?date=2026-09-19&tz=Mars/Base", headers=_auth())
     assert response.status_code == 422
+
+
+# --- meals/today: the user's local day, water and liquids -------------------------------
+
+NOW = datetime(2026, 9, 20, 6, 45, tzinfo=timezone.utc)  # 23:45 on 19 Sep in Los Angeles (PDT, UTC-7)
+GOALS = {"calorie_goal": 2000, "protein_goal_g": 150, "carb_goal_g": 200, "fat_goal_g": 65}
+
+
+class _Now(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz)
+
+
+def _today_meal(meal_id: str, started_at: str, *items: dict) -> dict:
+    return {"id": meal_id, "started_at": started_at, "meal_items": list(items)}
+
+
+def _wire_today(sb, *meals: dict):
+    """The profile's goals, and the meals inside the started_at window the router asks for."""
+    sb.on("profiles", "select", Result(data=GOALS))
+    sb.on("meals", "select", lambda q: Result(data=[m for m in meals if q.filter("gte")[1] <= m["started_at"] < q.filter("lt")[1]]))
+
+
+def _get_today(query: str = ""):
+    with patch("app.routers.meals.datetime", _Now):
+        return client.get(f"/api/v1/meals/today{query}", headers=_auth())
+
+
+# One evening seen from two zones: in Los Angeles "now" is still the 19th, in UTC it is the 20th.
+BEFORE = _today_meal("before", "2026-09-19T06:59:00+00:00", {"calories": 900})  # 23:59 on the 18th in LA
+MORNING = _today_meal("morning", "2026-09-19T15:00:00+00:00", {"calories": 300, "protein_g": 20, "carbs_g": 30, "fat_g": 10})  # 08:00 on the 19th in LA
+LATE = _today_meal("late", "2026-09-20T06:30:00+00:00", {"calories": 200, "protein_g": 5, "carbs_g": 40, "fat_g": 2})  # 23:30 on the 19th in LA, already the 20th in UTC
+AFTER = _today_meal("after", "2026-09-20T07:01:00+00:00", {"calories": 100, "protein_g": 1, "carbs_g": 20, "fat_g": 0})  # 00:01 on the 20th in LA
+
+
+def test_meals_today_is_the_users_local_day(sb):
+    _wire_today(sb, BEFORE, MORNING, LATE, AFTER)
+
+    response = _get_today("?tz=America/Los_Angeles")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["date"] == "2026-09-19"
+    # 23:30 local is already the 20th in UTC, but it still belongs to the local 19th.
+    assert [m["id"] for m in body["meals"]] == ["morning", "late"]
+    assert body["total_calories"] == 500
+    query = sb.one("meals", "select")
+    assert query.filter("gte") == ("started_at", "2026-09-19T07:00:00+00:00")
+    assert query.filter("lt") == ("started_at", "2026-09-20T07:00:00+00:00")
+
+
+def test_meals_today_without_tz_is_still_the_utc_day(sb):
+    _wire_today(sb, BEFORE, MORNING, LATE, AFTER)
+
+    response = _get_today()
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["date"] == "2026-09-20"
+    assert [m["id"] for m in body["meals"]] == ["late", "after"]
+    assert (body["total_calories"], body["total_protein_g"], body["total_carbs_g"], body["total_fat_g"]) == (300, 6, 60, 2)
+    assert GOALS.items() <= body["goals"].items()
+    query = sb.one("meals", "select")
+    window = [datetime.fromisoformat(query.filter(op)[1]) for op in ("gte", "lt")]
+    assert window == [datetime(2026, 9, 20, tzinfo=timezone.utc), datetime(2026, 9, 21, tzinfo=timezone.utc)]
+    assert _get_today("?tz=UTC").json() == body
+
+
+def test_meals_today_unknown_tz_is_422(sb):
+    response = _get_today("?tz=Mars/Base")
+
+    assert response.status_code == 422
+    assert response.json() == {"error": "Unknown time zone"}
+    assert sb.data_queries == []
+
+
+def test_meals_today_water_counts_only_liquid_items(sb):
+    _wire_today(sb, _today_meal(
+        "drinks", "2026-09-20T01:00:00+00:00",
+        {"dish_name": "Coca-Cola", "calories": 150, "water_ml": 330, "is_liquid": True},
+        {"dish_name": "Banana", "calories": 105, "water_ml": 90, "is_liquid": False},  # a solid's moisture is not drinking water
+        {"dish_name": "Coffee", "calories": 5, "water_ml": 240, "is_liquid": True},
+    ))
+
+    body = _get_today().json()
+
+    assert body["total_water_ml"] == 570
+    assert body["total_liquids"] == [
+        {"name": "Coca-Cola", "water_ml": 330, "calories": 150},
+        {"name": "Coffee", "water_ml": 240, "calories": 5},
+    ]
+
+
+def test_meals_today_on_an_empty_day_has_the_water_goal_and_no_water(sb):
+    _wire_today(sb)
+
+    body = _get_today().json()
+
+    assert body["goals"] == {**GOALS, "water_goal_ml": 2000}
+    assert (body["total_water_ml"], body["total_liquids"]) == (0, [])
 
 
 def _wire_manual_meal(sb, linked: bool = False):

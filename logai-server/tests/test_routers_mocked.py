@@ -155,8 +155,8 @@ def test_aggregate_day_sums_items_and_falls_back_to_meal_totals():
 
     # The day window is [day, day+1) in UTC.
     gte = sb.table.return_value.select.return_value.eq.return_value.is_.return_value.gte
-    gte.assert_called_once_with("started_at", "2026-09-18T00:00:00Z")
-    gte.return_value.lt.assert_called_once_with("started_at", "2026-09-19T00:00:00Z")
+    gte.assert_called_once_with("started_at", "2026-09-18T00:00:00+00:00")
+    gte.return_value.lt.assert_called_once_with("started_at", "2026-09-19T00:00:00+00:00")
 
 
 # --- PostgREST / httpx errors never reach the server log ----------------------
