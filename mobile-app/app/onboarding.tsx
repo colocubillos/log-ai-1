@@ -13,7 +13,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { PrimaryButton } from '../components/PrimaryButton';
 import { OptionPicker } from '../components/OptionPicker';
 import { UnitToggle } from '../components/UnitToggle';
-import { COLORS } from '../constants/theme';
+import { COLORS, RADIUS, SPACE, TYPE } from '../constants/theme';
 import { useAuth } from '../context/AuthContext';
 import {
   ActivityLevel,
@@ -43,6 +43,17 @@ const GOAL_OPTIONS: { value: Goal; label: string; subtitle: string; emoji: strin
 ];
 
 const STEP_COUNT = 8;
+
+const HINTS = [
+  'We will use it to greet you.',
+  'Age helps us estimate how much energy you burn.',
+  'Pick the unit you prefer, we convert for you.',
+  'Pick the unit you prefer, we convert for you.',
+  'Used only for your calorie estimate.',
+  'How much do you move in a typical week?',
+  'We tune your targets to this.',
+  'Here is where we will start. You can change it later.',
+];
 
 export default function Onboarding() {
   const router = useRouter();
@@ -160,13 +171,14 @@ export default function Onboarding() {
   return (
     <SafeAreaView style={styles.safe}>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <View style={styles.column}>
         <View style={styles.progressTrack}>
           <View style={[styles.progressFill, { width: `${((step + 1) / STEP_COUNT) * 100}%` }]} />
         </View>
 
         <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
           {step === 0 && (
-            <Step title="What's your name?">
+            <Step index={step} title="What's your name?">
               <TextInput
                 style={styles.input}
                 value={name}
@@ -179,7 +191,7 @@ export default function Onboarding() {
           )}
 
           {step === 1 && (
-            <Step title="How old are you?">
+            <Step index={step} title="How old are you?">
               <TextInput
                 style={styles.input}
                 value={age}
@@ -193,7 +205,7 @@ export default function Onboarding() {
           )}
 
           {step === 2 && (
-            <Step title="What's your weight?">
+            <Step index={step} title="What's your weight?">
               <UnitToggle
                 options={[
                   { value: 'kg', label: 'kg' },
@@ -214,7 +226,7 @@ export default function Onboarding() {
           )}
 
           {step === 3 && (
-            <Step title="What's your height?">
+            <Step index={step} title="What's your height?">
               <UnitToggle
                 options={[
                   { value: 'cm', label: 'cm' },
@@ -256,7 +268,7 @@ export default function Onboarding() {
           )}
 
           {step === 4 && (
-            <Step title="Sex">
+            <Step index={step} title="Sex">
               <OptionPicker
                 options={[
                   { value: 'female', label: 'Female', emoji: '♀️' },
@@ -269,19 +281,19 @@ export default function Onboarding() {
           )}
 
           {step === 5 && (
-            <Step title="Activity level">
+            <Step index={step} title="Activity level">
               <OptionPicker options={ACTIVITY_OPTIONS} value={activityLevel} onChange={setActivityLevel} />
             </Step>
           )}
 
           {step === 6 && (
-            <Step title="What's your goal?">
+            <Step index={step} title="What's your goal?">
               <OptionPicker options={GOAL_OPTIONS} value={goal} onChange={setGoal} />
             </Step>
           )}
 
           {step === 7 && goals && (
-            <Step title="🎯 Your personalized targets">
+            <Step index={step} title="🎯 Your personalized targets">
               <View style={styles.summaryCard}>
                 <SummaryRow label="🔥 Daily calories" value={`${goals.calorieGoal} cal`} />
                 <SummaryRow label="🥩 Protein" value={`${goals.proteinGoalG} g`} />
@@ -309,15 +321,18 @@ export default function Onboarding() {
             style={{ flex: 1 }}
           />
         </View>
+        </View>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
 
-function Step({ title, children }: { title: string; children: React.ReactNode }) {
+function Step({ index, title, children }: { index: number; title: string; children: React.ReactNode }) {
   return (
     <View>
+      <Text style={styles.eyebrow}>{`Step ${index + 1} of ${STEP_COUNT}`}</Text>
       <Text style={styles.title}>{title}</Text>
+      <Text style={styles.hint}>{HINTS[index]}</Text>
       {children}
     </View>
   );
@@ -354,17 +369,17 @@ const styles = StyleSheet.create({
     padding: 24,
     justifyContent: 'center',
   },
-  title: {
-    fontSize: 26,
-    fontWeight: '700',
-    color: COLORS.text,
-    marginBottom: 24,
-  },
+  column: { flex: 1, width: '100%', maxWidth: 480, alignSelf: 'center' },
+  eyebrow: { ...TYPE.label, color: COLORS.accent, textTransform: 'uppercase', letterSpacing: 1.2 },
+  title: { ...TYPE.h1, color: COLORS.text, marginTop: SPACE.xs },
+  hint: { ...TYPE.body, color: COLORS.textMuted, marginTop: SPACE.sm, marginBottom: SPACE.lg },
   input: {
     height: 56,
     borderWidth: 1.5,
     borderColor: COLORS.border,
-    borderRadius: 14,
+    backgroundColor: COLORS.card,
+    outlineColor: COLORS.accent,
+    borderRadius: RADIUS.md,
     paddingHorizontal: 16,
     fontSize: 17,
     color: COLORS.text,
@@ -379,8 +394,10 @@ const styles = StyleSheet.create({
   },
   summaryCard: {
     backgroundColor: COLORS.card,
-    borderRadius: 16,
-    padding: 18,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.lg,
+    padding: SPACE.lg,
     gap: 14,
   },
   summaryRow: {
