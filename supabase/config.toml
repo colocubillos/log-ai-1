@@ -1,0 +1,2 @@
+# Supabase CLI project config. Local-dev defaults; the remote project is linked by ref.
+project_id = "qpypybqylsltgroyfjva"
