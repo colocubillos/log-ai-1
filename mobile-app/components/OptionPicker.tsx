@@ -50,8 +50,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
   },
   optionSelected: {
-    borderColor: COLORS.text,
-    backgroundColor: COLORS.text,
+    borderColor: COLORS.accent,
+    backgroundColor: COLORS.accentSoft,
   },
   emoji: {
     fontSize: 24,
@@ -63,7 +63,7 @@ const styles = StyleSheet.create({
     color: COLORS.text,
   },
   labelSelected: {
-    color: '#ffffff',
+    color: COLORS.text,
   },
   subtitle: {
     fontSize: 12,
@@ -71,6 +71,6 @@ const styles = StyleSheet.create({
     marginTop: 3,
   },
   subtitleSelected: {
-    color: '#cccccc',
+    color: 'COLORS.textMuted',
   },
 });

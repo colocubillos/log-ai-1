@@ -42,6 +42,11 @@ const GOAL_OPTIONS: { value: Goal; label: string; subtitle: string; emoji: strin
   { value: 'improve_health', label: 'Improve health', subtitle: 'Balanced nutrition, no deficit', emoji: '🌿' },
 ];
 
+// Sensible human ranges. Same limits the API should enforce (see docs/validation-plan.md).
+const RANGE = { age: [13, 120], weightKg: [30, 300], heightCm: [100, 250] } as const;
+const inRange = (v: number, [lo, hi]: readonly [number, number]) => Number.isFinite(v) && v >= lo && v <= hi;
+const digits = (t: string) => t.replace(/[^0-9.]/g, '').replace(/(\..*)\./g, '$1');
+
 export default function Onboarding() {
   const router = useRouter();
   const { user, updateProfile } = useAuth();
@@ -72,11 +77,27 @@ export default function Onboarding() {
   }, [heightUnit, heightCmInput, heightFtInput, heightInInput]);
 
   const ageNum = parseFloat(age);
+  const ageOk = inRange(ageNum, RANGE.age);
+  const weightOk = inRange(weightKg, RANGE.weightKg);
+  const heightOk = inRange(heightCm, RANGE.heightCm);
+
+  // Errors show after a field is left (or on a failed save), never while typing.
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const touch = (k: string) => setTouched((t) => ({ ...t, [k]: true }));
+  const lbs = (kg: number) => Math.round(kgToLbs(kg));
+  const weightRange =
+    weightUnit === 'kg'
+      ? `${RANGE.weightKg[0]}–${RANGE.weightKg[1]} kg`
+      : `${lbs(RANGE.weightKg[0])}–${lbs(RANGE.weightKg[1])} lbs`;
+  const heightRange =
+    heightUnit === 'cm'
+      ? `${RANGE.heightCm[0]}–${RANGE.heightCm[1]} cm`
+      : `3 ft 4 in – 8 ft 2 in`;
 
   const goals = useMemo(() => {
-    if (!sex || !activityLevel || !goal || !weightKg || !heightCm || !ageNum) return null;
+    if (!sex || !activityLevel || !goal || !weightOk || !heightOk || !ageOk) return null;
     return calculateGoals(sex, weightKg, heightCm, ageNum, activityLevel, goal);
-  }, [sex, activityLevel, goal, weightKg, heightCm, ageNum]);
+  }, [sex, activityLevel, goal, weightOk, heightOk, ageOk, weightKg, heightCm, ageNum]);
 
   const onWeightUnitChange = (unit: 'kg' | 'lbs') => {
     if (unit === weightUnit) return;
@@ -102,7 +123,7 @@ export default function Onboarding() {
     setHeightUnit(unit);
   };
 
-  const ready = !!goals && ageNum > 0 && ageNum < 120;
+  const ready = !!goals;
 
   const save = async () => {
     if (!ready || !sex || !activityLevel || !goal) return;
@@ -148,11 +169,13 @@ export default function Onboarding() {
               <TextInput
                 style={styles.input}
                 value={age}
-                onChangeText={setAge}
+                onChangeText={(t) => setAge(digits(t).split('.')[0])}
+                onBlur={() => touch('age')}
                 placeholder="Age"
                 placeholderTextColor="#aaa"
                 keyboardType="number-pad"
               />
+              <FieldError show={touched.age && !ageOk} text={`Enter an age between ${RANGE.age[0]} and ${RANGE.age[1]}`} />
               <Text style={[styles.label, styles.gap]}>Sex</Text>
               <OptionPicker
                 options={[
@@ -177,11 +200,13 @@ export default function Onboarding() {
               <TextInput
                 style={[styles.input, { marginTop: 12 }]}
                 value={weightUnit === 'kg' ? weightKgInput : weightLbsInput}
-                onChangeText={weightUnit === 'kg' ? setWeightKgInput : setWeightLbsInput}
+                onChangeText={(t) => (weightUnit === 'kg' ? setWeightKgInput : setWeightLbsInput)(digits(t))}
+                onBlur={() => touch('weight')}
                 placeholder={weightUnit === 'kg' ? 'Weight in kg' : 'Weight in lbs'}
                 placeholderTextColor="#aaa"
                 keyboardType="decimal-pad"
               />
+              <FieldError show={touched.weight && !weightOk} text={`Enter a weight between ${weightRange}`} />
               <Text style={[styles.label, styles.gap]}>Height</Text>
               <UnitToggle
                 options={[
@@ -195,7 +220,8 @@ export default function Onboarding() {
                 <TextInput
                   style={[styles.input, { marginTop: 12 }]}
                   value={heightCmInput}
-                  onChangeText={setHeightCmInput}
+                  onChangeText={(t) => setHeightCmInput(digits(t))}
+                  onBlur={() => touch('height')}
                   placeholder="Height in cm"
                   placeholderTextColor="#aaa"
                   keyboardType="decimal-pad"
@@ -205,7 +231,8 @@ export default function Onboarding() {
                   <TextInput
                     style={[styles.input, styles.rowInput]}
                     value={heightFtInput}
-                    onChangeText={setHeightFtInput}
+                    onChangeText={(t) => setHeightFtInput(digits(t).split('.')[0])}
+                    onBlur={() => touch('height')}
                     placeholder="ft"
                     placeholderTextColor="#aaa"
                     keyboardType="number-pad"
@@ -213,13 +240,15 @@ export default function Onboarding() {
                   <TextInput
                     style={[styles.input, styles.rowInput]}
                     value={heightInInput}
-                    onChangeText={setHeightInInput}
+                    onChangeText={(t) => setHeightInInput(digits(t).split('.')[0])}
+                    onBlur={() => touch('height')}
                     placeholder="in"
                     placeholderTextColor="#aaa"
                     keyboardType="number-pad"
                   />
                 </View>
               )}
+              <FieldError show={touched.height && !heightOk} text={`Enter a height between ${heightRange}`} />
             </Section>
 
             <Section title="Activity level">
@@ -259,6 +288,10 @@ export default function Onboarding() {
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
+}
+
+function FieldError({ show, text }: { show?: boolean; text: string }) {
+  return show ? <Text style={styles.fieldError}>{text}</Text> : null;
 }
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
@@ -307,6 +340,7 @@ const styles = StyleSheet.create({
     marginTop: 12,
     textAlign: 'center',
   },
+  fieldError: { ...TYPE.caption, color: COLORS.danger, marginTop: 6 },
   label: { ...TYPE.label, color: COLORS.text, marginBottom: 6 },
   gap: { marginTop: SPACE.md },
   section: {
