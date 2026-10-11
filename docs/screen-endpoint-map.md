@@ -12,11 +12,11 @@ Phase 1a of the build checklist. Source: `mobile-app/lib/api.ts` and the screens
 
 | Screen (file) | Old Flask call | Staging equivalent | Demo | Gap / work |
 |---|---|---|---|---|
-| Login (`app/login.tsx`, `AuthContext.login`) | `POST /login` {username, password} -> {token, user} | **Supabase Auth** `signInWithPassword` (client side), then `GET /api/v1/profiles/me` | YES | Supabase uses **email**, not username. Add the Supabase client + env. Rebuild the `user` object from the profile. |
+| Login (`app/login.tsx`, `AuthContext.login`) | `POST /login` {username, password} -> {token, user} | **Supabase Auth** `signInWithPassword` (client side), then `GET /api/v1/profiles/me` | YES | **Decided: email + password** (label "Email", email keyboard, no auto-capitalize). Add the Supabase client + env. Rebuild the `user` object from the profile. |
 | Log out (`profile.tsx`, `AuthContext.logout`) | `POST /logout` | Supabase `signOut()` (no server route) | YES | Drop the server call. |
 | Onboarding (`app/onboarding.tsx`) | `POST /profile` via `updateProfile` | `PATCH /api/v1/profiles/me` | YES | Renames: `name`->`display_name`. Staging recalculates goals and sets `onboarded` itself. Response is the profile, not `{user}`. |
 | Edit profile (`app/edit-profile.tsx`) | `POST /profile` | `PATCH /api/v1/profiles/me` | no | Same renames as onboarding. |
-| Home (`(tabs)/index.tsx`) | `GET /today` (polled), `GET /battery` (polled) | `GET /api/v1/meals/today` | YES | Renames: `total_fats_g`->`total_fat_g`, `carbs_goal_g`->`carb_goal_g`, `fats_goal_g`->`fat_goal_g`. **Missing in staging:** `total_water_ml`, `total_liquids`, `water_goal_ml`, `user.name` (take the name from the profile). "Today" is the **UTC** day on this route; `GET /api/v1/meals?date=&tz=` is time-zone aware. Meal object shape differs (see below). |
+| Home (`(tabs)/index.tsx`) | `GET /today` (polled), `GET /battery` (polled) | `GET /api/v1/meals/today` | YES | Renames: `total_fats_g`->`total_fat_g`, `carbs_goal_g`->`carb_goal_g`, `fats_goal_g`->`fat_goal_g`. **Backend work first (see "Backend work" below):** staging has no `total_water_ml`, `total_liquids`, `water_goal_ml`, and its "today" is the UTC day. `user.name` comes from the profile. For meal cards with photos use `GET /api/v1/meals?date=&tz=` (has `thumbnail_url` and the episode badge); `/meals/today` returns raw meals without them. Meal object shape differs (see below). |
 | Home battery badge | `GET /battery` | **missing** | no | No battery route on staging. Hide the badge. |
 | Gallery / meal list (`(tabs)/gallery.tsx`) | `GET /photos` (filenames) + `GET /today` | `GET /api/v1/meals` (has `thumbnail_url`, items, `episode` badge) or `GET /api/v1/episodes` (sessions, `thumbnail_url`, `item_count`) | YES | No `/photos` list route. Photos are **signed URLs that expire**, so `api.photoUrl()` and filename-based images go away. Gallery should list sessions, not single photos. |
 | Photo detail (`components/PhotoDetailModal.tsx`) | image `GET /photos/<filename>`, meal fields from `/today` | `GET /api/v1/episodes/{id}` (`frames`, `cart` items, per-item source) | YES | Needs the new cart fields: items, grams, source badge. Frames come as signed URLs. |
@@ -51,8 +51,26 @@ Phase 1a of the build checklist. Source: `mobile-app/lib/api.ts` and the screens
 
 Everything else (edit profile, battery, manual add, delete, phone upload) can wait or is already unused.
 
-## Open questions for Phase 1b
+## Decisions (11 Oct 2026)
 
-- Login field: ask users for email, or map a username to an email?
-- Home "today" on UTC vs the user's time zone (Phase 1c asks for the time zone; `/meals/today` is UTC).
-- Water and liquids: drop from the demo UI, or add to staging later?
+1. **Log in with email + password** (Supabase Auth). The demo uses a seeded account; there is no in-app sign-up (the old app had none either).
+2. **"Today" follows the user's own time zone.**
+3. **Keep water and liquids** on Home.
+
+## Backend work these create (own checkpoint, before Home / Phase 1c)
+
+All in `logai-server`, no migration, tests first. Staging only gets it after the Phase 2d redeploy; until then test against a local `uvicorn`.
+
+**A. Time zone**
+- `GET /api/v1/meals/today` takes an optional `tz` (IANA name, e.g. `Asia/Kolkata`); "today" is that zone's local midnight to midnight. No `tz` = UTC as now, so the web app and existing tests are unaffected. Unknown name = 422, same as `GET /meals`.
+- `_local_day_bounds()` already exists (in `routers/meals.py`, used by `GET /meals?date=&tz=`). Move it next to `aggregate_day` in `services/nutrition.py` and give `aggregate_day(user_id, day, tz="UTC")` a `tz`.
+- The app sends the device zone (`Intl.DateTimeFormat().resolvedOptions().timeZone`, or `expo-localization`). Times shown in the app already render in the device zone.
+- Left alone on purpose: `nutrition_daily` and `/nutrition/score` stay keyed by the UTC day (only the web dashboard uses them; Home does not show them). `profiles.timezone` exists but nothing reads or writes it; revisit after the demo.
+
+**B. Water and liquids**
+- Add to `GET /meals/today`: `total_water_ml`, `total_liquids` (`[{name, water_ml, calories}]`) and `goals.water_goal_ml` (constant 2000, as Flask had).
+- **Count only items with `is_liquid = true`.** `meal_items.water_ml` is also filled for solid foods: the new episode prompt asks for `water_ml` without "only for drinks" (Flask's prompt said "ml if a drink else 0"), and USDA grounding scales each row's moisture (`food_reference.water_ml`, seeded from USDA "Water"). A plain sum would show a banana as about 90 ml of drinking water.
+- Known limit: items typed in the cart editor are saved with `is_liquid = false`, so a typed "coffee" does not count. Later fix: a toggle in the editor, or infer from the matched row. For the demo, use photographed drinks.
+- `aggregate_day` also feeds `refresh_daily`; extra keys are harmless because the `nutrition_daily` upsert lists its columns.
+
+**Tests first:** (1) an item at 23:30 local that is already the next UTC day lands in the right local day; (2) no `tz` gives today's result unchanged; (3) unknown `tz` gives 422; (4) water sums only liquid items and ignores a solid with `water_ml > 0`; (5) `water_goal_ml` is present.
