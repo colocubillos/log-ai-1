@@ -22,3 +22,14 @@ export const MACRO_SOFT = {
   carbs: '#fef9c3',
   fats: '#dcfce7',
 };
+
+export const SPACE = { xs: 4, sm: 8, md: 16, lg: 24, xl: 40 };
+export const RADIUS = { md: 14, lg: 20, pill: 999 };
+
+export const TYPE = {
+  h1: { fontSize: 30, fontWeight: '800', letterSpacing: -0.5 },
+  h2: { fontSize: 22, fontWeight: '700', letterSpacing: -0.3 },
+  body: { fontSize: 16, fontWeight: '400' },
+  label: { fontSize: 13, fontWeight: '600' },
+  caption: { fontSize: 13, fontWeight: '400' },
+} as const;
