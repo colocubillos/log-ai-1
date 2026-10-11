@@ -1,0 +1,58 @@
+# Screen to endpoint map: main's Expo app vs staging API
+
+Phase 1a of the build checklist. Source: `mobile-app/lib/api.ts` and the screens that call it (read-only; no code changed).
+
+- Old API (Flask, `main`, live): `https://log-ai-1-production.up.railway.app` (hard-coded as `API_BASE_URL`). Never touched before Phase 6.
+- New API (FastAPI, `staging`): `log-ai-1-staging.up.railway.app`, routes under `/api/v1`.
+- Auth changes everywhere: old = `POST /login` returning a custom token; new = Supabase Auth, then `Authorization: Bearer <Supabase access token>`.
+
+**Demo** column: **YES** = needed Thursday 15 Oct. Gap column: what has to change in the app or the backend.
+
+## Screens
+
+| Screen (file) | Old Flask call | Staging equivalent | Demo | Gap / work |
+|---|---|---|---|---|
+| Login (`app/login.tsx`, `AuthContext.login`) | `POST /login` {username, password} -> {token, user} | **Supabase Auth** `signInWithPassword` (client side), then `GET /api/v1/profiles/me` | YES | Supabase uses **email**, not username. Add the Supabase client + env. Rebuild the `user` object from the profile. |
+| Log out (`profile.tsx`, `AuthContext.logout`) | `POST /logout` | Supabase `signOut()` (no server route) | YES | Drop the server call. |
+| Onboarding (`app/onboarding.tsx`) | `POST /profile` via `updateProfile` | `PATCH /api/v1/profiles/me` | YES | Renames: `name`->`display_name`. Staging recalculates goals and sets `onboarded` itself. Response is the profile, not `{user}`. |
+| Edit profile (`app/edit-profile.tsx`) | `POST /profile` | `PATCH /api/v1/profiles/me` | no | Same renames as onboarding. |
+| Home (`(tabs)/index.tsx`) | `GET /today` (polled), `GET /battery` (polled) | `GET /api/v1/meals/today` | YES | Renames: `total_fats_g`->`total_fat_g`, `carbs_goal_g`->`carb_goal_g`, `fats_goal_g`->`fat_goal_g`. **Missing in staging:** `total_water_ml`, `total_liquids`, `water_goal_ml`, `user.name` (take the name from the profile). "Today" is the **UTC** day on this route; `GET /api/v1/meals?date=&tz=` is time-zone aware. Meal object shape differs (see below). |
+| Home battery badge | `GET /battery` | **missing** | no | No battery route on staging. Hide the badge. |
+| Gallery / meal list (`(tabs)/gallery.tsx`) | `GET /photos` (filenames) + `GET /today` | `GET /api/v1/meals` (has `thumbnail_url`, items, `episode` badge) or `GET /api/v1/episodes` (sessions, `thumbnail_url`, `item_count`) | YES | No `/photos` list route. Photos are **signed URLs that expire**, so `api.photoUrl()` and filename-based images go away. Gallery should list sessions, not single photos. |
+| Photo detail (`components/PhotoDetailModal.tsx`) | image `GET /photos/<filename>`, meal fields from `/today` | `GET /api/v1/episodes/{id}` (`frames`, `cart` items, per-item source) | YES | Needs the new cart fields: items, grams, source badge. Frames come as signed URLs. |
+| Review / confirm / edit cart | none (did not exist) | `POST /api/v1/episodes/{id}/confirm`, `/dismiss`, `/close` | YES | **New UI** needed. This is the main new screen of Phase 1d. |
+| Profile (`(tabs)/profile.tsx`) | `GET /meals` (streak, stats) | `GET /api/v1/meals` | no | Profile stats come from `getMeals`; re-check `lib/streak.ts` against the new meal shape. |
+| Connection badge (`ConnectionBadge`, `BleContext`) | none (no network; stub) | device status from last upload time (Phase 1e) | no | Hide the BLE badge. |
+| Add meal manually (`api.addMeal`) | `POST /meals/add` | `POST /api/v1/meals` | no | **Unused by any screen today.** Field `fats_g`->`fat_g`. |
+| Delete meal (`api.deleteMeal`) | `POST /meals/delete` {timestamp} | `DELETE /api/v1/meals/{meal_id}` | no | **Unused by any screen today.** Delete is by `id`, not timestamp. |
+| Phone photo upload (`api.uploadPhoto`) | `POST /upload` | `POST /api/v1/uploads` (auth via `resolve_upload_auth`) | no | **Unused by any screen today.** Useful as the demo-room fallback (Phase 3d). |
+
+## Shape differences that touch every screen
+
+| Old `Meal` (Flask) | New meal (staging) |
+|---|---|
+| `timestamp` is the identity | `id` (uuid) is the identity |
+| `data.{dish_name, calories, protein_g, carbs_g, fats_g, ...}` on one object | meal -> `meal_items[]` (each: `dish_name`, `calories`, `protein_g`, `carbs_g`, `fat_g`, `portion_size`, ...) plus grounding fields |
+| `photo_filename` | `thumbnail_url` (signed, expiring) |
+| `confidence_percent` 0-100 | `confidence` 0-1 |
+| no review state | `episode: {id, state}` drives "Auto-logged · Review" |
+
+## Staging routes with no screen yet
+
+`GET /api/v1/episodes`, `GET /api/v1/episodes/{id}`, `POST .../confirm|dismiss|close`, `GET /api/v1/nutrition/daily`, `GET /api/v1/nutrition/score`, `PUT /api/v1/meals/{id}/items`.
+
+## Demo-critical set (do these first)
+
+1. Login + log out (Supabase)
+2. Onboarding / profile (goals so the ring has a target)
+3. Home (ring + today's total, from `/meals/today`)
+4. Meal list (sessions from `/episodes` or meals)
+5. Photo detail + review cart (new)
+
+Everything else (edit profile, battery, manual add, delete, phone upload) can wait or is already unused.
+
+## Open questions for Phase 1b
+
+- Login field: ask users for email, or map a username to an email?
+- Home "today" on UTC vs the user's time zone (Phase 1c asks for the time zone; `/meals/today` is UTC).
+- Water and liquids: drop from the demo UI, or add to staging later?
