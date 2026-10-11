@@ -71,6 +71,6 @@ const styles = StyleSheet.create({
     marginTop: 3,
   },
   subtitleSelected: {
-    color: 'COLORS.textMuted',
+    color: COLORS.textMuted,
   },
 });
