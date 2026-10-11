@@ -136,7 +136,7 @@ export default function Onboarding() {
     setSubmitting(true);
     try {
       await updateProfile({
-        name: name.trim(),
+        display_name: name.trim(),
         age: Math.round(ageNum),
         weight_kg: weightKg,
         height_cm: heightCm,

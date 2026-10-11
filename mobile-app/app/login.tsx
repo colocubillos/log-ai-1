@@ -5,12 +5,12 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { PrimaryButton } from '../components/PrimaryButton';
 import { COLORS } from '../constants/theme';
 import { useAuth } from '../context/AuthContext';
-import { ApiError } from '../lib/api';
 
 export default function Login() {
   const router = useRouter();
-  const { login } = useAuth();
-  const [username, setUsername] = useState('');
+  const { login, signup } = useAuth();
+  const [isSignup, setIsSignup] = useState(false);
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -19,10 +19,18 @@ export default function Login() {
     setError(null);
     setLoading(true);
     try {
-      await login(username.trim(), password);
+      if (isSignup) {
+        if (!(await signup(email.trim(), password))) {
+          setError('Check your email to confirm your account, then log in.');
+          setIsSignup(false);
+          return;
+        }
+      } else {
+        await login(email.trim(), password);
+      }
       router.replace('/(tabs)');
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : 'Something went wrong. Please try again.');
+      setError(e instanceof Error ? e.message : 'Something went wrong. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -36,12 +44,14 @@ export default function Login() {
 
         <TextInput
           style={styles.input}
-          value={username}
-          onChangeText={setUsername}
-          placeholder="Username"
+          value={email}
+          onChangeText={setEmail}
+          placeholder="Email"
           placeholderTextColor="#aaa"
           autoCapitalize="none"
-          autoComplete="username"
+          autoCorrect={false}
+          keyboardType="email-address"
+          autoComplete="email"
         />
         <TextInput
           style={[styles.input, { marginTop: 12 }]}
@@ -50,18 +60,21 @@ export default function Login() {
           placeholder="Password"
           placeholderTextColor="#aaa"
           secureTextEntry
-          autoComplete="password"
+          autoComplete={isSignup ? 'new-password' : 'password'}
         />
 
         {error && <Text style={styles.error}>{error}</Text>}
 
         <PrimaryButton
-          label="Log in"
+          label={isSignup ? 'Sign up' : 'Log in'}
           onPress={onSubmit}
           loading={loading}
-          disabled={!username.trim() || !password}
+          disabled={!email.trim() || !password}
           style={{ marginTop: 20 }}
         />
+        <Text style={styles.toggle} onPress={() => { setError(null); setIsSignup(!isSignup); }}>
+          {isSignup ? 'Have an account? Log in' : 'New here? Sign up'}
+        </Text>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -97,6 +110,7 @@ const styles = StyleSheet.create({
     fontSize: 17,
     color: COLORS.text,
   },
+  toggle: { color: COLORS.accent, marginTop: 18, textAlign: 'center', fontSize: 15 },
   error: {
     color: COLORS.danger,
     marginTop: 12,

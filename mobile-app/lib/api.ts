@@ -1,4 +1,4 @@
-export const API_BASE_URL = 'https://log-ai-1-production.up.railway.app';
+export const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'https://log-ai-1-staging.up.railway.app';
 
 export interface ApiUser {
   username: string;
@@ -19,8 +19,24 @@ export interface ApiUser {
   created_at: string;
 }
 
+export interface StagingProfile {
+  id: string;
+  display_name: string | null;
+  height_cm: number | null;
+  weight_kg: number | null;
+  age: number | null;
+  sex: 'male' | 'female' | null;
+  activity_level: string | null;
+  goal: string | null;
+  calorie_goal: number | null;
+  protein_goal_g: number | null;
+  carb_goal_g: number | null;
+  fat_goal_g: number | null;
+  onboarded: boolean;
+}
+
 export interface ProfilePayload {
-  name: string;
+  display_name: string;
   age: number;
   weight_kg: number;
   height_cm: number;
@@ -100,17 +116,11 @@ async function request<T>(path: string, options: RequestInit = {}, token?: strin
 }
 
 export const api = {
-  login(username: string, password: string) {
-    return request<{ token: string; user: ApiUser }>('/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
-    });
-  },
-  logout(token: string) {
-    return request<{ status: string }>('/logout', { method: 'POST' }, token);
+  getProfile(token: string) {
+    return request<StagingProfile>('/api/v1/profiles/me', { method: 'GET' }, token);
   },
   updateProfile(token: string, payload: Partial<ProfilePayload>) {
-    return request<{ user: ApiUser }>('/profile', { method: 'POST', body: JSON.stringify(payload) }, token);
+    return request<StagingProfile>('/api/v1/profiles/me', { method: 'PATCH', body: JSON.stringify(payload) }, token);
   },
   getToday(token: string) {
     return request<TodayResponse>('/today', { method: 'GET' }, token);

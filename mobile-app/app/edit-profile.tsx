@@ -54,7 +54,7 @@ export default function EditProfile() {
     setSaving(true);
     try {
       await updateProfile({
-        name: name.trim(),
+        display_name: name.trim(),
         age: Number(age),
         weight_kg: Number(weightKg),
         height_cm: Number(heightCm),
