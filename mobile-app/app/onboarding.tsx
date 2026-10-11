@@ -79,7 +79,8 @@ export default function Onboarding() {
   const ageNum = parseFloat(age);
   const ageOk = inRange(ageNum, RANGE.age);
   const weightOk = inRange(weightKg, RANGE.weightKg);
-  const heightOk = inRange(heightCm, RANGE.heightCm);
+  const heightOk =
+    inRange(heightCm, RANGE.heightCm) && (heightUnit === 'cm' || parseFloat(heightInInput || '0') < 12);
 
   // Errors show after a field is left (or on a failed save), never while typing.
   const [touched, setTouched] = useState<Record<string, boolean>>({});
