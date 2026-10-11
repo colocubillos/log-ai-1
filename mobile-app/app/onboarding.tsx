@@ -337,6 +337,7 @@ const styles = StyleSheet.create({
   },
   rowInput: {
     flex: 1,
+    minWidth: 0,
   },
   errorText: {
     color: COLORS.danger,
