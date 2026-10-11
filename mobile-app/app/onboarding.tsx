@@ -42,6 +42,9 @@ const GOAL_OPTIONS: { value: Goal; label: string; subtitle: string; emoji: strin
   { value: 'improve_health', label: 'Improve health', subtitle: 'Balanced nutrition, no deficit', emoji: '🌿' },
 ];
 
+// US, Liberia and Myanmar use pounds and feet; everyone else starts on kg and cm.
+const IMPERIAL = /-(US|LR|MM)\b/.test(Intl.DateTimeFormat().resolvedOptions().locale);
+
 // Sensible human ranges. Same limits the API should enforce (see docs/validation-plan.md).
 const RANGE = { age: [13, 120], weightKg: [30, 300], heightCm: [100, 250] } as const;
 const inRange = (v: number, [lo, hi]: readonly [number, number]) => Number.isFinite(v) && v >= lo && v <= hi;
@@ -55,10 +58,10 @@ export default function Onboarding() {
 
   const [name, setName] = useState(user?.name ?? '');
   const [age, setAge] = useState('');
-  const [weightUnit, setWeightUnit] = useState<'kg' | 'lbs'>('kg');
+  const [weightUnit, setWeightUnit] = useState<'kg' | 'lbs'>(IMPERIAL ? 'lbs' : 'kg');
   const [weightKgInput, setWeightKgInput] = useState('');
   const [weightLbsInput, setWeightLbsInput] = useState('');
-  const [heightUnit, setHeightUnit] = useState<'cm' | 'ft'>('cm');
+  const [heightUnit, setHeightUnit] = useState<'cm' | 'ft'>(IMPERIAL ? 'ft' : 'cm');
   const [heightCmInput, setHeightCmInput] = useState('');
   const [heightFtInput, setHeightFtInput] = useState('');
   const [heightInInput, setHeightInInput] = useState('');
