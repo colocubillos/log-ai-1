@@ -14,3 +14,5 @@ How apps like MyFitnessPal, Noom, Cronometer and Apple Health do it: keep the us
 4. **Edit profile.** `edit-profile.tsx` reuses the same checks; extract the range helpers when it is touched.
 5. **Sign-up.** Raise the Supabase minimum password length above 6 and show Supabase's own error text. Add a forgot-password link after the demo.
 6. **Names.** Display name is not unique on purpose. Trim it and cap it at 60 characters in the schema.
+7. **Date of birth (after the demo).** Add a `birth_date` column on `profiles` (migration), compute age from it in the goal calculation, keep `age` only as a fallback for existing rows. It stays current across birthdays and gives a stronger age gate if one is needed. Treat it as more sensitive than age: add it to `DATA_CLASSIFICATION.md`, and add a Terms and Privacy tick at sign-up at the same time.
+8. **Default units.** Done: onboarding starts on lbs and ft/in for US, Liberia and Myanmar devices, kg and cm elsewhere.
