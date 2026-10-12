@@ -1,0 +1,29 @@
+import httpx
+import pytest
+
+from app.core.supabase import _RetryOnceClient
+
+
+def _client(handler):
+    return _RetryOnceClient(transport=httpx.MockTransport(handler))
+
+
+def test_retries_once_on_stale_connection():
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        if len(calls) == 1:
+            raise httpx.ReadError("stale")
+        return httpx.Response(200)
+
+    assert _client(handler).get("http://x/").status_code == 200
+    assert len(calls) == 2
+
+
+def test_gives_up_after_one_retry():
+    def handler(req):
+        raise httpx.ReadError("dead")
+
+    with pytest.raises(httpx.ReadError):
+        _client(handler).get("http://x/")

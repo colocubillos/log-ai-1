@@ -3,12 +3,16 @@ from datetime import datetime, timezone
 
 import bcrypt
 import jwt
-from fastapi import Depends, Header, Request
+from fastapi import Depends, Request, Security
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.core.supabase import get_supabase_client
 
 logger = logging.getLogger(__name__)
+
+# auto_error=False keeps our own 401 bodies; the scheme only feeds Swagger's Authorize button.
+_bearer = HTTPBearer(auto_error=False)
 
 _jwks_client: jwt.PyJWKClient | None = None
 
@@ -72,11 +76,14 @@ def verify_jwt(token: str) -> dict:
         raise AppException(401, "Invalid or expired token") from e
 
 
-def get_current_user(request: Request, authorization: str = Header(default="")) -> dict:
+def get_current_user(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None = Security(_bearer),
+) -> dict:
     """FastAPI dependency: extract user from JWT in Authorization header."""
-    if not authorization.lower().startswith("bearer "):
+    if creds is None:
         raise AppException(401, "Missing authorization header")
-    token = authorization[7:].strip()
+    token = creds.credentials.strip()
     payload = verify_jwt(token)
     user_id = payload.get("sub")
     if not user_id:
@@ -85,10 +92,13 @@ def get_current_user(request: Request, authorization: str = Header(default="")) 
     return {"id": user_id, "email": payload.get("email", "")}
 
 
-def resolve_upload_auth(request: Request, authorization: str = Header(default="")) -> dict:
+def resolve_upload_auth(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None = Security(_bearer),
+) -> dict:
     """Resolve either a JWT or a device key to a user dict.
     Device keys are used by necklace hardware that can't do OAuth."""
-    token = authorization.replace("Bearer ", "").strip() if authorization else ""
+    token = creds.credentials.strip() if creds else ""
     if not token:
         raise AppException(401, "Missing authorization")
 
