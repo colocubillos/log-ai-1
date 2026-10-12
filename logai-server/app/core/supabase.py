@@ -7,10 +7,10 @@ from app.core.config import settings
 class _RetryOnceClient(httpx.Client):
     """A keep-alive socket can go stale on Supabase's side; the first request on
     it fails with ReadError/RemoteProtocolError. Retry once on a fresh socket,
-    but only methods that are safe to repeat: a POST may have been applied
+    but only methods that are safe to repeat (our PATCHes set absolute values): a POST may have been applied
     before the connection died. Short keepalive (below) makes POSTs rarely hit this."""
 
-    _SAFE = {"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}
+    _SAFE = {"GET", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"}
 
     def send(self, request, **kwargs):
         try:
@@ -21,10 +21,12 @@ class _RetryOnceClient(httpx.Client):
             return super().send(request, **kwargs)
 
 
+def _http_client() -> httpx.Client:
+    return _RetryOnceClient(timeout=120, follow_redirects=True, limits=httpx.Limits(keepalive_expiry=5))
+
+
 def _client(key: str) -> Client:
-    http = _RetryOnceClient(
-        timeout=120, follow_redirects=True, limits=httpx.Limits(keepalive_expiry=5)
-    )
+    http = _http_client()
     return create_client(settings.supabase_url, key, options=SyncClientOptions(httpx_client=http))
 
 
