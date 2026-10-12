@@ -27,3 +27,15 @@ def test_gives_up_after_one_retry():
 
     with pytest.raises(httpx.ReadError):
         _client(handler).get("http://x/")
+
+
+def test_post_is_not_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        raise httpx.ReadError("maybe applied")
+
+    with pytest.raises(httpx.ReadError):
+        _client(handler).post("http://x/", json={})
+    assert len(calls) == 1

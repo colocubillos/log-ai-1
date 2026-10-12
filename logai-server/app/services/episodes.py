@@ -18,6 +18,7 @@ same user at once, so
 All timestamps are written as ISO-8601 UTC strings.
 """
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable
@@ -568,6 +569,8 @@ def finalize_episode(
                 meal_id = log_episode_meal(analyzed, payload)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Episode %s: auto-log attempt %d failed: %s", episode_id, attempt, type(e).__name__)
+                if attempt == 1:
+                    time.sleep(0.5)
             else:
                 if meal_id is not None:
                     analyzed = {**analyzed, "meal_id": meal_id}

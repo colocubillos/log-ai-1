@@ -64,11 +64,15 @@ def _bad_tokens(ec_key):
     }
 
 
-@pytest.mark.parametrize("path", ["/api/v1/profiles/me", "/api/v1/episodes"])
-def test_bad_tokens_are_401(ec_key, monkeypatch, path):
+@pytest.mark.parametrize("method,path", PROTECTED)
+def test_bad_tokens_are_401(ec_key, monkeypatch, method, path):
     monkeypatch.setattr(settings, "supabase_jwt_issuer_check", True)
+    # upload auth falls back to a device-key lookup: an empty key table
+    sb = MagicMock()
+    sb.table.return_value.select.return_value.eq.return_value.execute.return_value.data = []
+    monkeypatch.setattr("app.core.security.get_supabase_client", lambda: sb)
     for name, token in _bad_tokens(ec_key).items():
-        assert _call("GET", path, token).status_code == 401, name
+        assert _call(method, path, token).status_code == 401, name
 
 
 def test_revoked_or_unknown_device_key_is_401():

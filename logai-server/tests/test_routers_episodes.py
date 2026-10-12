@@ -1420,3 +1420,17 @@ def test_finalize_retries_auto_log_once(sb):
     assert len(calls) == 2
     assert result["state"] == "analyzed"
     assert result.get("meal_id")
+
+
+def test_photo_link_failure_after_meal_link_does_not_trigger_a_retry(sb):
+    state = {"row": _episode(state="closed", primary_analysis_id=None, frame_count=4, analysis_attempts=0)}
+    svc = _wire_finalize(sb, state, None)
+
+    def boom(query):
+        raise RuntimeError("photos update failed")
+
+    sb.on("photos", "update", boom)
+    result, _ = _finalize(svc, _verdict())
+
+    assert result.get("meal_id")
+    assert len(sb.of("meals", "insert")) == 1

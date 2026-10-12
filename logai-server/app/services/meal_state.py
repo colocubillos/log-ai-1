@@ -336,7 +336,10 @@ def log_episode_meal(episode: dict, items: list[dict]) -> str | None:
         if not (linked.data if linked is not None else None):
             soft_delete_meal(meal_id)
             return None
-        sb.table("photos").update({"meal_id": meal_id}).eq("episode_id", episode["id"]).execute()
+        try:
+            sb.table("photos").update({"meal_id": meal_id}).eq("episode_id", episode["id"]).execute()
+        except Exception as e:  # noqa: BLE001 - the meal is already linked; don't make callers retry it
+            logger.warning("Episode %s: pointing photos at meal failed: %s", episode["id"], type(e).__name__)
 
     refresh_daily_quietly(episode["user_id"], episode["opened_at"])
     return meal_id
