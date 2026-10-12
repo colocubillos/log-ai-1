@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from app.core.supabase import _RetryOnceClient, _http_client
+from app.core.supabase import _RetryOnceClient
 
 
 def _client(handler):
@@ -52,7 +52,3 @@ def test_patch_is_retried():
 
     assert _client(handler).patch("http://x/", json={}).status_code == 200
 
-
-def test_idle_sockets_are_dropped_before_they_go_stale():
-    pool = _http_client()._transport._pool
-    assert pool._keepalive_expiry == 5
