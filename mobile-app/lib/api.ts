@@ -88,6 +88,36 @@ export interface TodayResponse {
   };
 }
 
+export interface StagingMealItem {
+  dish_name: string;
+  calories: number | null;
+}
+
+export interface StagingMeal {
+  id: string;
+  started_at: string;
+  total_calories: number | null;
+  meal_items: StagingMealItem[];
+}
+
+export interface StagingToday {
+  date: string;
+  total_calories: number;
+  total_protein_g: number;
+  total_carbs_g: number;
+  total_fat_g: number;
+  total_water_ml: number;
+  total_liquids: { name: string; water_ml: number; calories: number }[];
+  meals: StagingMeal[];
+  goals: {
+    calorie_goal: number | null;
+    protein_goal_g: number | null;
+    carb_goal_g: number | null;
+    fat_goal_g: number | null;
+    water_goal_ml: number;
+  } | null;
+}
+
 class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -121,6 +151,10 @@ export const api = {
   },
   updateProfile(token: string, payload: Partial<ProfilePayload>) {
     return request<StagingProfile>('/api/v1/profiles/me', { method: 'PATCH', body: JSON.stringify(payload) }, token);
+  },
+  getMealsToday(token: string) {
+    const tz = encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    return request<StagingToday>(`/api/v1/meals/today?tz=${tz}`, { method: 'GET' }, token);
   },
   getToday(token: string) {
     return request<TodayResponse>('/today', { method: 'GET' }, token);

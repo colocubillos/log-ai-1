@@ -1,58 +1,52 @@
 import { useCallback } from 'react';
 import { RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { ConnectionBadge } from '../../components/ConnectionBadge';
 import { ProgressRing } from '../../components/ProgressRing';
-import { ExpandableMealCard } from '../../components/ExpandableMealCard';
 import { COLORS, MACRO_SOFT, RING_COLORS } from '../../constants/theme';
 import { useAuth } from '../../context/AuthContext';
-import { api } from '../../lib/api';
+import { api, StagingMeal } from '../../lib/api';
 import { usePolling } from '../../lib/usePolling';
 
 const REFRESH_MS = 10000;
 const WATER_GOAL_ML = 2000;
+
+const mealName = (m: StagingMeal) => m.meal_items.map((i) => i.dish_name).join(', ') || 'Meal';
+const mealKcal = (m: StagingMeal) =>
+  m.meal_items.length ? m.meal_items.reduce((n, i) => n + (i.calories ?? 0), 0) : m.total_calories ?? 0;
 
 export default function Dashboard() {
   const { token, user } = useAuth();
 
   const fetchToday = useCallback(() => {
     if (!token) return Promise.resolve(null);
-    return api.getToday(token);
+    return api.getMealsToday(token);
   }, [token]);
 
-  const fetchBattery = useCallback(() => {
-    if (!token) return Promise.resolve(null);
-    return api.getBattery(token);
-  }, [token]);
-
-  const { data: today, refresh: refreshToday } = usePolling(fetchToday, REFRESH_MS, [token]);
-  const { data: battery, refresh: refreshBattery } = usePolling(fetchBattery, REFRESH_MS, [token]);
+  const { data: today, error, refresh: refreshToday } = usePolling(fetchToday, REFRESH_MS, [token]);
 
   const calorieGoal = today?.goals?.calorie_goal ?? user?.calorie_goal ?? 2000;
   const proteinGoal = today?.goals?.protein_goal_g ?? user?.protein_goal_g ?? 1;
-  const carbsGoal = today?.goals?.carbs_goal_g ?? user?.carbs_goal_g ?? 1;
-  const fatsGoal = today?.goals?.fats_goal_g ?? user?.fats_goal_g ?? 1;
+  const carbsGoal = today?.goals?.carb_goal_g ?? user?.carbs_goal_g ?? 1;
+  const fatsGoal = today?.goals?.fat_goal_g ?? user?.fats_goal_g ?? 1;
   const waterGoal = today?.goals?.water_goal_ml ?? WATER_GOAL_ML;
 
   const consumedCalories = today?.total_calories ?? 0;
   const consumedProtein = today?.total_protein_g ?? 0;
   const consumedCarbs = today?.total_carbs_g ?? 0;
-  const consumedFats = today?.total_fats_g ?? 0;
+  const consumedFats = today?.total_fat_g ?? 0;
   const consumedWater = today?.total_water_ml ?? 0;
 
-  const todayLabel = new Date().toLocaleDateString(undefined, {
+  // today.date is the user's local day (YYYY-MM-DD); parse as local noon to avoid a UTC day shift.
+  const todayLabel = (today ? new Date(`${today.date}T12:00:00`) : new Date()).toLocaleDateString(undefined, {
     weekday: 'long',
     month: 'long',
     day: 'numeric',
   });
 
   const meals = today?.meals ?? [];
-  const sortedMeals = [...meals].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  const sortedMeals = [...meals].sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime());
 
-  const refreshAll = () => {
-    refreshToday();
-    refreshBattery();
-  };
+  const refreshAll = refreshToday;
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
@@ -65,8 +59,14 @@ export default function Dashboard() {
             <Text style={styles.greeting}>Hi, {user?.name ?? 'there'} 👋</Text>
             <Text style={styles.date}>{todayLabel}</Text>
           </View>
-          <ConnectionBadge />
         </View>
+
+        {error && (
+          <View style={styles.errorBox}>
+            <Text style={styles.errorText}>Couldn't load today's data. Pull to refresh.</Text>
+            <Text style={styles.errorDetail}>{error.message}</Text>
+          </View>
+        )}
 
         <View style={styles.card}>
           <Text style={styles.cardTitle}>🔥 Calories today</Text>
@@ -127,27 +127,21 @@ export default function Dashboard() {
           </View>
         </View>
 
-        <View style={styles.card}>
-          <View style={styles.cardHeaderRow}>
-            <Text style={styles.cardTitle}>🔋 Necklace battery</Text>
-            <Text style={styles.cardSubtitle}>{battery?.level != null ? `${battery.level}%` : '—'}</Text>
-          </View>
-          <View style={styles.track}>
-            <View style={[styles.trackFill, { width: `${battery?.level ?? 0}%`, backgroundColor: COLORS.text }]} />
-          </View>
-        </View>
-
         <View style={styles.mealsSection}>
           <Text style={styles.cardTitle}>🍽️ Today's meals</Text>
           {sortedMeals.length === 0 ? (
-            <Text style={styles.emptyText}>No meals detected yet 🍽️</Text>
+            <Text style={styles.emptyText}>No meals yet today. Meals appear here once your necklace logs one 🍽️</Text>
           ) : (
             sortedMeals.map((meal) => (
-              <ExpandableMealCard
-                key={meal.timestamp}
-                meal={meal}
-                photoUri={meal.photo_filename ? api.photoUrl(meal.photo_filename) : undefined}
-              />
+              <View key={meal.id} style={styles.mealRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.mealName} numberOfLines={1}>{mealName(meal)}</Text>
+                  <Text style={styles.mealTime}>
+                    {new Date(meal.started_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
+                  </Text>
+                </View>
+                <Text style={styles.mealKcal}>{Math.round(mealKcal(meal))} kcal</Text>
+              </View>
             ))
           )}
         </View>
@@ -353,6 +347,21 @@ const styles = StyleSheet.create({
     marginTop: 8,
     textAlign: 'center',
   },
+  errorBox: { backgroundColor: '#fdecee', borderRadius: 14, padding: 14 },
+  errorText: { color: COLORS.danger, fontWeight: '700', fontSize: 14 },
+  errorDetail: { color: COLORS.textMuted, fontSize: 12, marginTop: 4 },
+  mealRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: COLORS.card,
+    borderRadius: 14,
+    padding: 14,
+    marginTop: 8,
+    gap: 12,
+  },
+  mealName: { fontSize: 15, fontWeight: '600', color: COLORS.text },
+  mealTime: { fontSize: 12, color: COLORS.textMuted, marginTop: 2 },
+  mealKcal: { fontSize: 15, fontWeight: '700', color: COLORS.text },
   fab: {
     position: 'absolute',
     bottom: 24,
