@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import { RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useRouter } from 'expo-router';
 import { ProgressRing } from '../../components/ProgressRing';
 import { COLORS, MACRO_SOFT, RING_COLORS } from '../../constants/theme';
 import { useAuth } from '../../context/AuthContext';
@@ -16,6 +17,7 @@ const mealKcal = (m: StagingMeal) =>
 
 export default function Dashboard() {
   const { token, user } = useAuth();
+  const router = useRouter();
 
   const fetchToday = useCallback(() => {
     if (!token) return Promise.resolve(null);
@@ -133,7 +135,7 @@ export default function Dashboard() {
             <Text style={styles.emptyText}>No meals yet today. Meals appear here once your necklace logs one 🍽️</Text>
           ) : (
             sortedMeals.map((meal) => (
-              <View key={meal.id} style={styles.mealRow}>
+              <TouchableOpacity key={meal.id} style={styles.mealRow} activeOpacity={0.7} onPress={() => router.push(`/meal/${meal.id}`)}>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.mealName} numberOfLines={1}>{mealName(meal)}</Text>
                   <Text style={styles.mealTime}>
@@ -141,7 +143,7 @@ export default function Dashboard() {
                   </Text>
                 </View>
                 <Text style={styles.mealKcal}>{Math.round(mealKcal(meal))} kcal</Text>
-              </View>
+              </TouchableOpacity>
             ))
           )}
         </View>

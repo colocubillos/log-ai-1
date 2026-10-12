@@ -1,113 +1,98 @@
-import { useCallback, useState } from 'react';
-import { Dimensions, FlatList, RefreshControl, StyleSheet, Text, View } from 'react-native';
+import { useCallback } from 'react';
+import { FlatList, Image, RefreshControl, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { ConnectionBadge } from '../../components/ConnectionBadge';
-import { PhotoGridItem } from '../../components/PhotoGridItem';
-import { PhotoDetailModal } from '../../components/PhotoDetailModal';
-import { COLORS } from '../../constants/theme';
+import { SourceBadge } from '../../components/SourceBadge';
+import { COLORS, RADIUS, SPACE } from '../../constants/theme';
 import { useAuth } from '../../context/AuthContext';
-import { api, Meal } from '../../lib/api';
+import { api, ListMeal } from '../../lib/api';
 import { usePolling } from '../../lib/usePolling';
 
-const REFRESH_MS = 10000;
-const COLUMNS = 2;
-const GAP = 8;
+const REFRESH_MS = 30000;
 
-interface GalleryData {
-  filenames: string[];
-  mealsByFilename: Record<string, Meal>;
-}
+const kcal = (m: ListMeal) =>
+  Math.round(m.meal_items.length ? m.meal_items.reduce((n, i) => n + (i.calories ?? 0), 0) : m.total_calories ?? 0);
 
+// GET /meals, not /episodes: it also lists typed meals and carries calories, items and the review badge.
 export default function Gallery() {
   const { token } = useAuth();
-  const [selected, setSelected] = useState<{ uri: string; meal: Meal } | null>(null);
+  const router = useRouter();
 
-  const fetchGallery = useCallback(async (): Promise<GalleryData> => {
-    if (!token) return { filenames: [], mealsByFilename: {} };
-    const [filenames, today] = await Promise.all([api.getPhotos(token), api.getToday(token)]);
-    const mealsByFilename: Record<string, Meal> = {};
-    for (const meal of today.meals) {
-      if (meal.photo_filename) mealsByFilename[meal.photo_filename] = meal;
-    }
-    return { filenames, mealsByFilename };
-  }, [token]);
-
-  const { data, refresh } = usePolling<GalleryData>(fetchGallery, REFRESH_MS, [token]);
-
-  const filenames = (data?.filenames ?? []).filter((f) => data?.mealsByFilename[f]);
-  const screenWidth = Dimensions.get('window').width;
-  const itemSize = (screenWidth - 20 * 2 - GAP * (COLUMNS - 1)) / COLUMNS;
-  const authHeader = token ? `Bearer ${token}` : undefined;
+  const { data, error, isLoading, refresh } = usePolling<ListMeal[]>(
+    useCallback(async () => (token ? api.getListMeals(token) : []), [token]),
+    REFRESH_MS,
+    [token],
+  );
+  // Signed photo URLs expire: refetch every time the tab is shown.
+  useFocusEffect(useCallback(() => { refresh(); }, [refresh]));
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <View style={styles.header}>
-        <Text style={styles.title}>Gallery</Text>
+        <Text style={styles.title}>Meals</Text>
         <ConnectionBadge />
       </View>
 
-      <FlatList
-        data={filenames}
-        keyExtractor={(f) => f}
-        numColumns={COLUMNS}
-        contentContainerStyle={styles.gridContent}
-        columnWrapperStyle={{ gap: GAP }}
-        refreshControl={<RefreshControl refreshing={false} onRefresh={refresh} tintColor={COLORS.accent} />}
-        ListEmptyComponent={
-          <Text style={styles.emptyText}>No photos yet today.</Text>
-        }
-        renderItem={({ item }) => {
-          const meal = data!.mealsByFilename[item];
-          const uri = api.photoUrl(item);
-          return (
-            <PhotoGridItem
-              uri={uri}
-              meal={meal}
-              itemSize={itemSize}
-              authHeader={authHeader}
-              onPress={() => setSelected({ uri, meal })}
-            />
-          );
-        }}
-      />
-
-      <PhotoDetailModal
-        visible={!!selected}
-        uri={selected?.uri ?? null}
-        meal={selected?.meal ?? null}
-        authHeader={authHeader}
-        onClose={() => setSelected(null)}
-      />
+      {error && !data ? (
+        <Text style={styles.error}>Couldn't load meals: {error.message}</Text>
+      ) : (
+        <FlatList
+          data={data ?? []}
+          keyExtractor={(m) => m.id}
+          contentContainerStyle={styles.list}
+          refreshControl={<RefreshControl refreshing={false} onRefresh={refresh} tintColor={COLORS.accent} />}
+          ListHeaderComponent={error ? <Text style={styles.error}>Refresh failed: {error.message}</Text> : null}
+          ListEmptyComponent={<Text style={styles.empty}>{isLoading ? 'Loading…' : 'No meals yet.'}</Text>}
+          renderItem={({ item: m }) => (
+            <TouchableOpacity style={styles.card} activeOpacity={0.85} onPress={() => router.push(`/meal/${m.id}`)}>
+              {m.thumbnail_url ? (
+                <Image source={{ uri: m.thumbnail_url }} style={styles.thumb} />
+              ) : (
+                <View style={[styles.thumb, styles.noThumb]}><Text style={styles.noThumbText}>Typed</Text></View>
+              )}
+              <View style={{ flex: 1 }}>
+                <View style={styles.row}>
+                  <Text style={styles.time}>
+                    {new Date(m.started_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                  </Text>
+                  {m.episode?.state === 'analyzed' ? <Text style={styles.review}>Auto-logged · Review</Text> : null}
+                </View>
+                {m.meal_items.map((i, k) => (
+                  <View key={i.id ?? k} style={styles.itemRow}>
+                    <Text style={styles.item} numberOfLines={1}>
+                      {i.dish_name}{i.grams ? ` · ${Math.round(i.grams)} g` : ''}
+                    </Text>
+                    <SourceBadge source={i.nutrition_source} />
+                    <Text style={styles.itemKcal}>{Math.round(i.calories ?? 0)}</Text>
+                  </View>
+                ))}
+                <Text style={styles.total}>{kcal(m)} kcal</Text>
+              </View>
+            </TouchableOpacity>
+          )}
+        />
+      )}
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: {
-    flex: 1,
-    backgroundColor: COLORS.background,
-  },
-  header: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingTop: 8,
-    paddingBottom: 12,
-  },
-  title: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: COLORS.text,
-  },
-  gridContent: {
-    paddingHorizontal: 20,
-    paddingBottom: 40,
-  },
-  emptyText: {
-    color: COLORS.textMuted,
-    fontSize: 14,
-    marginTop: 40,
-    textAlign: 'center',
-  },
+  safe: { flex: 1, backgroundColor: COLORS.background },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingTop: 8, paddingBottom: 12 },
+  title: { fontSize: 22, fontWeight: '700', color: COLORS.text },
+  list: { paddingHorizontal: 20, paddingBottom: 40, gap: SPACE.sm },
+  card: { flexDirection: 'row', gap: SPACE.md, backgroundColor: COLORS.card, borderRadius: RADIUS.md, padding: SPACE.sm, borderWidth: 1, borderColor: COLORS.border },
+  thumb: { width: 84, height: 84, borderRadius: 10, backgroundColor: COLORS.track },
+  noThumb: { alignItems: 'center', justifyContent: 'center' },
+  noThumbText: { color: COLORS.textMuted, fontSize: 12 },
+  row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 },
+  time: { fontSize: 12, color: COLORS.textMuted },
+  review: { fontSize: 11, fontWeight: '700', color: COLORS.accent },
+  itemRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2 },
+  item: { flex: 1, fontSize: 14, color: COLORS.text },
+  itemKcal: { fontSize: 13, color: COLORS.textMuted, minWidth: 32, textAlign: 'right' },
+  total: { fontSize: 14, fontWeight: '700', color: COLORS.text, marginTop: 6 },
+  empty: { color: COLORS.textMuted, fontSize: 14, marginTop: 40, textAlign: 'center' },
+  error: { color: COLORS.danger, fontSize: 14, margin: 20, textAlign: 'center' },
 });

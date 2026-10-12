@@ -89,8 +89,23 @@ export interface TodayResponse {
 }
 
 export interface StagingMealItem {
+  id?: string;
   dish_name: string;
+  brand?: string | null;
   calories: number | null;
+  protein_g?: number | null;
+  carbs_g?: number | null;
+  fat_g?: number | null;
+  fiber_g?: number | null;
+  sugar_g?: number | null;
+  sodium_mg?: number | null;
+  water_ml?: number | null;
+  portion_size?: string | null;
+  portion_eaten_percent?: number | null;
+  is_liquid?: boolean;
+  grams?: number | null;
+  nutrition_source?: string | null;
+  confidence?: number | null;
 }
 
 export interface StagingMeal {
@@ -98,6 +113,53 @@ export interface StagingMeal {
   started_at: string;
   total_calories: number | null;
   meal_items: StagingMealItem[];
+}
+
+export interface ListMeal extends StagingMeal {
+  source: string;
+  thumbnail_url: string | null;
+  episode: { id: string; state: string } | null;
+}
+
+export interface Nutrition {
+  calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+}
+
+export interface CartItem {
+  index: number;
+  dish_name: string;
+  brand: string | null;
+  portion_grams_start: number;
+  nutrition_source: string | null;
+  consumed_fraction: number;
+  nutrition_consumed: Nutrition;
+}
+
+export interface FinalItem {
+  index: number | null;
+  dish_name: string;
+  brand: string | null;
+  grams: number | null;
+  consumed_fraction: number;
+  nutrition_source: string | null;
+  nutrition_consumed: Nutrition;
+}
+
+export interface EpisodeDetail {
+  id: string;
+  state: string;
+  meal_id: string | null;
+  frames: { photo_id: string; taken_at: string; url: string | null }[];
+  cart: CartItem[];
+  confirmation: { final_items: FinalItem[]; removed_item_indexes: number[] } | null;
+}
+
+export interface ConfirmBody {
+  items: { index: number; keep: boolean; consumed_fraction?: number; grams?: number; dish_name?: string; brand?: string }[];
+  added_items: { dish_name: string; grams?: number; consumed_fraction: number; calories: number; protein_g: number; carbs_g: number; fat_g: number; brand?: string }[];
 }
 
 export interface StagingToday {
@@ -156,6 +218,23 @@ export const api = {
     const tz = encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone);
     return request<StagingToday>(`/api/v1/meals/today?tz=${tz}`, { method: 'GET' }, token);
   },
+  getListMeals(token: string, date?: string) {
+    const tz = encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    const q = date ? `?date=${date}&tz=${tz}` : '';
+    return request<{ meals: ListMeal[] }>(`/api/v1/meals${q}`, { method: 'GET' }, token).then((r) => r.meals);
+  },
+  getEpisode(token: string, id: string) {
+    return request<EpisodeDetail>(`/api/v1/episodes/${id}`, { method: 'GET' }, token);
+  },
+  confirmEpisode(token: string, id: string, body: ConfirmBody) {
+    return request<{ status: string; meal_id: string }>(`/api/v1/episodes/${id}/confirm`, { method: 'POST', body: JSON.stringify(body) }, token);
+  },
+  dismissEpisode(token: string, id: string) {
+    return request<{ status: string }>(`/api/v1/episodes/${id}/dismiss`, { method: 'POST', body: JSON.stringify({}) }, token);
+  },
+  replaceMealItems(token: string, mealId: string, items: object[]) {
+    return request<{ status: string }>(`/api/v1/meals/${mealId}/items`, { method: 'PUT', body: JSON.stringify({ items }) }, token);
+  },
   getToday(token: string) {
     return request<TodayResponse>('/today', { method: 'GET' }, token);
   },
@@ -168,14 +247,8 @@ export const api = {
   deleteMeal(token: string, timestamp: string) {
     return request<{ status: string }>('/meals/delete', { method: 'POST', body: JSON.stringify({ timestamp }) }, token);
   },
-  getPhotos(token: string) {
-    return request<string[]>('/photos', { method: 'GET' }, token);
-  },
   getBattery(token: string) {
     return request<{ level: number | null }>('/battery', { method: 'GET' }, token);
-  },
-  photoUrl(filename: string) {
-    return `${API_BASE_URL}/photos/${filename}`;
   },
   uploadPhoto(token: string, fileUri: string) {
     const form = new FormData();
