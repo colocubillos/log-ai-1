@@ -44,19 +44,22 @@ function rowsFromMeal(meal: ListMeal, ep: EpisodeDetail | null): Row[] {
     const src = f ?? c;
     const full = (f ? f.grams : c.portion_grams_start) ?? 0;
     const fraction = src.consumed_fraction;
+    // The saved meal item is the truth for calories and source (confirmation numbers can be stale).
+    const mi = meal.meal_items.find((m) => m.dish_name === src.dish_name);
     return {
       key: `c${c.index}`, index: c.index, base: null, name: src.dish_name, brand: src.brand,
       fullGrams: full, eatenText: full ? r1(full * fraction) : '', fraction,
-      kcal: src.nutrition_consumed.calories, macros: src.nutrition_consumed, source: src.nutrition_source,
+      kcal: mi?.calories ?? src.nutrition_consumed.calories, macros: src.nutrition_consumed, source: mi?.nutrition_source ?? src.nutrition_source,
       removed: !!ep.confirmation && !f,
     };
   });
   finals.filter((f) => f.index === null).forEach((f, k) => {
     const full = f.grams ?? 0;
+    const mi = meal.meal_items.find((m) => m.dish_name === f.dish_name);
     rows.push({
       key: `a${k}`, index: null, base: null, name: f.dish_name, brand: f.brand, fullGrams: full,
       eatenText: full ? r1(full * f.consumed_fraction) : '', fraction: f.consumed_fraction,
-      kcal: f.nutrition_consumed.calories, macros: f.nutrition_consumed, source: f.nutrition_source, removed: false,
+      kcal: mi?.calories ?? f.nutrition_consumed.calories, macros: f.nutrition_consumed, source: mi?.nutrition_source ?? f.nutrition_source, removed: false,
     });
   });
   return rows;
