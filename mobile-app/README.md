@@ -46,25 +46,11 @@ seeds two fixed accounts on startup (`FIXED_USERS` in `server.py`):
 4. Logging out (Profile tab) returns to the Login screen — onboarding state lives server-side
    per-username, so it's never repeated once completed, even after logout/reinstall.
 
-## BLE — important limitation
+## Device status
 
-The spec called for BLE scanning for a device named `log.ai` plus running in **Expo Go**.
-Those two requirements conflict: there is no real `expo-bluetooth` package, and the actual
-BLE library for React Native (`react-native-ble-plx`) requires native code that Expo Go
-cannot load.
-
-**Current behavior:** the app always shows the grey "WiFi mode" indicator
-(`context/BleContext.tsx`). The necklace talks to the backend directly over WiFi via
-`POST /upload`; the phone does not relay photos. This keeps the app 100% Expo Go compatible.
-
-**To add real BLE later:**
-1. `npx expo install react-native-ble-plx`
-2. Build a custom dev client: `npx expo run:ios` (or an EAS dev-client build) — Expo Go alone
-   won't work once a native BLE module is added.
-3. Replace the body of `BleProvider` in `context/BleContext.tsx` with a scanner that looks
-   for a device named `log.ai`, connects, reassembles incoming 512-byte JPEG chunks, and
-   calls `api.uploadPhoto()` with the result. Flip `mode` to `'ble'` once connected, and
-   add reconnect-on-disconnect logic.
+No Bluetooth. The necklace uploads over WiFi; the badge (`components/DeviceStatus.tsx`, on Home and
+Meals) shows the age of the newest photo from `GET /api/v1/uploads/latest` ("Last upload 5 min ago",
+green under 15 min), "No uploads yet", or "Status unknown" if the request fails.
 
 ## Project structure
 
@@ -82,7 +68,6 @@ app/
 components/             ProgressRing, PrimaryButton, OptionPicker, ExpandableMealCard, etc.
 context/
   AuthContext.tsx        token/user persistence (AsyncStorage), login/logout/updateProfile
-  BleContext.tsx          BLE status (stubbed — see above)
 lib/
   api.ts                  fetch wrapper for the backend
   nutrition.ts            BMR/TDEE/macro calc (mirrors server.py, used for the onboarding preview)

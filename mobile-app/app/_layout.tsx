@@ -5,7 +5,6 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { Slot, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { AuthProvider, useAuth } from '../context/AuthContext';
-import { BleProvider } from '../context/BleContext';
 import { COLORS } from '../constants/theme';
 
 function RootNavigation() {
@@ -42,10 +41,8 @@ export default function RootLayout() {
     <GestureHandlerRootView style={{ flex: 1 }}>
       <SafeAreaProvider>
         <AuthProvider>
-          <BleProvider>
-            <StatusBar style="dark" />
-            <RootNavigation />
-          </BleProvider>
+          <StatusBar style="dark" />
+          <RootNavigation />
         </AuthProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>

@@ -223,6 +223,9 @@ export const api = {
     const q = date ? `?date=${date}&tz=${tz}` : '';
     return request<{ meals: ListMeal[] }>(`/api/v1/meals${q}`, { method: 'GET' }, token).then((r) => r.meals);
   },
+  getLastUpload(token: string) {
+    return request<{ last_upload_at: string | null }>('/api/v1/uploads/latest', { method: 'GET' }, token);
+  },
   getEpisode(token: string, id: string) {
     return request<EpisodeDetail>(`/api/v1/episodes/${id}`, { method: 'GET' }, token);
   },

@@ -2,6 +2,7 @@ import { useCallback } from 'react';
 import { RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
+import { DeviceStatus } from '../../components/DeviceStatus';
 import { ProgressRing } from '../../components/ProgressRing';
 import { COLORS, MACRO_SOFT, RING_COLORS } from '../../constants/theme';
 import { useAuth } from '../../context/AuthContext';
@@ -60,6 +61,7 @@ export default function Dashboard() {
           <View>
             <Text style={styles.greeting}>Hi, {user?.name ?? 'there'} 👋</Text>
             <Text style={styles.date}>{todayLabel}</Text>
+            <View style={{ marginTop: 6 }}><DeviceStatus /></View>
           </View>
         </View>
 

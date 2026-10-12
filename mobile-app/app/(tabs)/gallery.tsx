@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import { FlatList, Image, RefreshControl, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { ConnectionBadge } from '../../components/ConnectionBadge';
+import { DeviceStatus } from '../../components/DeviceStatus';
 import { SourceBadge } from '../../components/SourceBadge';
 import { COLORS, RADIUS, SPACE } from '../../constants/theme';
 import { useAuth } from '../../context/AuthContext';
@@ -31,7 +31,7 @@ export default function Gallery() {
     <SafeAreaView style={styles.safe} edges={['top']}>
       <View style={styles.header}>
         <Text style={styles.title}>Meals</Text>
-        <ConnectionBadge />
+        <DeviceStatus />
       </View>
 
       {error && !data ? (

@@ -8,7 +8,7 @@ from PIL import UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
 
 from app.core.exceptions import AppException
-from app.core.security import resolve_upload_auth
+from app.core.security import get_current_user, resolve_upload_auth
 from app.core.supabase import get_supabase_client
 from app.services.image import strip_exif_and_compress, upload_to_storage, sharpness_score
 from app.services.analysis import analyze_food, check_food_present
@@ -181,3 +181,20 @@ async def upload_photo(
         "photo_id": photo_id,
         "pipeline": "episode" if use_episodes else "legacy",
     }
+
+
+@router.get("/latest")
+def latest_upload(user: dict = Depends(get_current_user)):
+    """When this user's newest photo arrived (any photo, food or not), or null
+    if they never uploaded. Drives the app's device-status badge."""
+    res = (
+        get_supabase_client()
+        .table("photos")
+        .select("created_at")
+        .eq("user_id", user["id"])
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    rows = (res.data or []) if res is not None else []
+    return {"last_upload_at": rows[0]["created_at"] if rows else None}
