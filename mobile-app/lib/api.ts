@@ -1,4 +1,8 @@
-export const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'https://log-ai-1-staging.up.railway.app';
+const baseUrl = process.env.EXPO_PUBLIC_API_URL;
+if (!baseUrl) {
+  throw new Error('EXPO_PUBLIC_API_URL is not set. Copy .env.example to .env.local and restart Expo.');
+}
+export const API_BASE_URL = baseUrl.replace(/\/+$/, '');
 
 export interface ApiUser {
   username: string;
@@ -43,49 +47,6 @@ export interface ProfilePayload {
   sex: 'male' | 'female';
   activity_level: string;
   goal: string;
-}
-
-export interface MealData {
-  food_detected: boolean;
-  dish_name: string;
-  brand: string | null;
-  calories: number;
-  protein_g: number;
-  carbs_g: number;
-  fats_g: number;
-  fiber_g: number;
-  sugar_g: number;
-  sodium_mg: number;
-  water_ml: number;
-  portion_size: string;
-  portion_eaten_percent: number;
-  is_liquid: boolean;
-  confidence_percent: number;
-}
-
-export interface Meal {
-  timestamp: string;
-  photo_filename: string | null;
-  data: MealData;
-}
-
-export interface TodayResponse {
-  date: string;
-  total_calories: number;
-  total_protein_g: number;
-  total_carbs_g: number;
-  total_fats_g: number;
-  total_water_ml: number;
-  total_liquids: { name: string; water_ml: number; calories: number }[];
-  meals: Meal[];
-  user?: { name: string };
-  goals?: {
-    calorie_goal: number;
-    protein_goal_g: number;
-    carbs_goal_g: number;
-    fats_goal_g: number;
-    water_goal_ml: number;
-  };
 }
 
 export interface StagingMealItem {
@@ -237,30 +198,6 @@ export const api = {
   },
   replaceMealItems(token: string, mealId: string, items: object[]) {
     return request<{ status: string }>(`/api/v1/meals/${mealId}/items`, { method: 'PUT', body: JSON.stringify({ items }) }, token);
-  },
-  getToday(token: string) {
-    return request<TodayResponse>('/today', { method: 'GET' }, token);
-  },
-  getMeals(token: string) {
-    return request<Meal[]>('/meals', { method: 'GET' }, token);
-  },
-  addMeal(token: string, payload: Partial<MealData> & { dish_name: string }) {
-    return request<{ status: string; meal: Meal }>('/meals/add', { method: 'POST', body: JSON.stringify(payload) }, token);
-  },
-  deleteMeal(token: string, timestamp: string) {
-    return request<{ status: string }>('/meals/delete', { method: 'POST', body: JSON.stringify({ timestamp }) }, token);
-  },
-  getBattery(token: string) {
-    return request<{ level: number | null }>('/battery', { method: 'GET' }, token);
-  },
-  uploadPhoto(token: string, fileUri: string) {
-    const form = new FormData();
-    form.append('photo', {
-      uri: fileUri,
-      name: 'photo.jpg',
-      type: 'image/jpeg',
-    } as unknown as Blob);
-    return request<{ status: string; meal?: Meal }>('/upload', { method: 'POST', body: form }, token);
   },
 };
 

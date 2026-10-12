@@ -1,7 +1,7 @@
 # log.ai mobile app
 
 React Native (Expo Router) client for the log.ai wearable nutrition tracker. Talks to the
-Flask backend at `https://log-ai-1-production.up.railway.app`.
+staging backend (`EXPO_PUBLIC_API_URL`, see `.env.example`).
 
 ## Setup
 

@@ -25,7 +25,7 @@ export default function Profile() {
   useEffect(() => {
     if (!token) return;
     api
-      .getMeals(token)
+      .getListMeals(token)
       .then((meals) => setStreak(computeStreak(meals)))
       .catch(() => setStreak(null));
   }, [token]);
