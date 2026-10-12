@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     # Swagger (/docs) is for the engineering team only: off unless ENABLE_DOCS=true.
     enable_docs: bool = False
 
+    # Browser origins allowed by CORS (comma-separated). Native apps send no Origin.
+    cors_origins: str = "http://localhost:3000,http://localhost:8081,http://localhost:19006"
+
     # Episode pipeline
     episode_idle_minutes: int = 7
     # Hard cap on an open episode's duration: food that never leaves the
@@ -29,6 +32,10 @@ class Settings(BaseSettings):
     analysis_timeout_seconds: int = 120
     # Shared secret the close-stale cron presents in X-Cron-Secret.
     cron_secret: str | None = None
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
     @property
     def analysis_providers_list(self) -> list[str]:

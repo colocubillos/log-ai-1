@@ -1097,7 +1097,8 @@ def test_finalize_stays_analyzed_without_meal_when_auto_log_fails(sb):
 
     assert result["state"] == "analyzed"
     assert result.get("meal_id") is None
-    assert [q.eq("id") for q in sb.of("meals", "update") if "deleted_at" in q.payload] == [MEAL_ID]
+    # two attempts, each cleaning up its partial meal
+    assert [q.eq("id") for q in sb.of("meals", "update") if "deleted_at" in q.payload] == [MEAL_ID, MEAL_ID]
 
 
 # --- meals: date filter + manual edit -------------------------------------------------
@@ -1380,3 +1381,42 @@ def test_openapi_lists_all_six_episode_routes():
     assert sum(len(v) for p, v in paths.items() if p.startswith("/api/v1/episodes")) == 6
     for path in ("/api/v1/episodes", "/api/v1/episodes/{episode_id}"):
         assert paths[path]["get"]["tags"] == ["episodes"]
+
+
+# --- cross-user (p2s) ---------------------------------------------------------------
+
+def test_dismiss_and_close_404_for_another_users_episode(sb):
+    sb.on("eating_episodes", "select", _owned_episode_responder(_episode(user_id=OTHER_USER_ID)))
+    dismiss = client.post(f"/api/v1/episodes/{EPISODE_ID}/dismiss", json={"reason": "false_positive"}, headers=_auth())
+    close = client.post(f"/api/v1/episodes/{EPISODE_ID}/close", headers=_auth())
+    assert (dismiss.status_code, close.status_code) == (404, 404)
+    assert [q for q in sb.data_queries if q.op != "select"] == []
+
+
+def test_delete_meal_is_scoped_to_the_caller(sb):
+    sb.on("meals", "update", Result(data=[]))
+    response = client.delete(f"/api/v1/meals/{MEAL_ID}", headers=_auth(OTHER_USER_ID))
+    assert response.status_code == 200
+    update = sb.one("meals", "update")
+    assert update.eq("id") == MEAL_ID
+    assert update.eq("user_id") == OTHER_USER_ID
+
+
+def test_finalize_retries_auto_log_once(sb):
+    state = {"row": _episode(state="closed", primary_analysis_id=None, frame_count=4, analysis_attempts=0)}
+    svc = _wire_finalize(sb, state, None)
+    calls = []
+    real = svc.log_episode_meal
+
+    def flaky(episode, items):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("transient")
+        return real(episode, items)
+
+    with patch.object(svc, "log_episode_meal", flaky):
+        result, _ = _finalize(svc, _verdict())
+
+    assert len(calls) == 2
+    assert result["state"] == "analyzed"
+    assert result.get("meal_id")

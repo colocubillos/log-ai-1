@@ -560,13 +560,18 @@ def finalize_episode(
     # leaves the episode analyzed with no meal; a manual confirm creates it.
     items = verdict.parsed()["items"]
     if verdict.wearer_eating and items:
-        try:
-            meal_id = log_episode_meal(analyzed, [episode_item_payload(item) for item in items])
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Episode %s: auto-log failed: %s", episode_id, type(e).__name__)
-        else:
-            if meal_id is not None:
-                analyzed = {**analyzed, "meal_id": meal_id}
+        payload = [episode_item_payload(item) for item in items]
+        # One retry: a transient DB error otherwise costs the wearer the meal
+        # (log_episode_meal cleans up its partial rows, so a re-run is safe).
+        for attempt in (1, 2):
+            try:
+                meal_id = log_episode_meal(analyzed, payload)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Episode %s: auto-log attempt %d failed: %s", episode_id, attempt, type(e).__name__)
+            else:
+                if meal_id is not None:
+                    analyzed = {**analyzed, "meal_id": meal_id}
+                break
     return analyzed
 
 
