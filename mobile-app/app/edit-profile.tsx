@@ -16,7 +16,7 @@ import { PrimaryButton } from '../components/PrimaryButton';
 import { OptionPicker } from '../components/OptionPicker';
 import { COLORS } from '../constants/theme';
 import { useAuth } from '../context/AuthContext';
-import { ActivityLevel, Goal, Sex } from '../lib/nutrition';
+import { ActivityLevel, Goal, Sex, round1 } from '../lib/nutrition';
 
 const ACTIVITY_OPTIONS: { value: ActivityLevel; label: string; emoji: string }[] = [
   { value: 'sedentary', label: 'Sedentary', emoji: '🪑' },
@@ -39,8 +39,8 @@ export default function EditProfile() {
   const { user, updateProfile } = useAuth();
   const [name, setName] = useState(user?.name ?? '');
   const [age, setAge] = useState(String(user?.age ?? ''));
-  const [weightKg, setWeightKg] = useState(String(user?.weight_kg ?? ''));
-  const [heightCm, setHeightCm] = useState(String(user?.height_cm ?? ''));
+  const [weightKg, setWeightKg] = useState(user?.weight_kg ? String(round1(user.weight_kg)) : '');
+  const [heightCm, setHeightCm] = useState(user?.height_cm ? String(round1(user.height_cm)) : '');
   const [sex, setSex] = useState<Sex>((user?.sex as Sex) ?? 'male');
   const [activityLevel, setActivityLevel] = useState<ActivityLevel>(
     (user?.activity_level as ActivityLevel) ?? 'moderate'
@@ -51,6 +51,11 @@ export default function EditProfile() {
 
   const onSave = async () => {
     setError(null);
+    const inRange = (v: number, [lo, hi]: readonly [number, number]) => v >= lo && v <= hi;
+    if (!inRange(Number(age), [13, 120]) || !inRange(Number(weightKg), [30, 300]) || !inRange(Number(heightCm), [100, 250])) {
+      setError('Check your details: age 13 to 120, weight 30 to 300 kg, height 100 to 250 cm.');
+      return;
+    }
     setSaving(true);
     try {
       await updateProfile({

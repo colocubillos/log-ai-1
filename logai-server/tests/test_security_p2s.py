@@ -94,3 +94,10 @@ def test_cors_allows_only_listed_origins():
 
     assert preflight("http://localhost:3000") == "http://localhost:3000"
     assert preflight("https://evil.example") is None
+
+
+def test_profile_update_refuses_out_of_range_body_stats():
+    from tests.test_routers_episodes import _auth
+
+    for body in ({"weight_kg": 0}, {"height_cm": 0}, {"age": 5}, {"weight_kg": 900}):
+        assert client.patch("/api/v1/profiles/me", json=body, headers=_auth()).status_code == 422, body

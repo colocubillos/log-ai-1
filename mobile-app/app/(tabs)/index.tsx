@@ -175,8 +175,8 @@ function MacroRing({
 }) {
   return (
     <View style={styles.macroBox}>
-      <ProgressRing size={56} strokeWidth={5} progress={value / goal} color={color} trackColor={trackColor}>
-        <Text style={[styles.macroPct, { color }]}>{Math.round(Math.min(value / goal, 1) * 100)}%</Text>
+      <ProgressRing size={56} strokeWidth={5} progress={goal > 0 ? value / goal : 0} color={color} trackColor={trackColor}>
+        <Text style={[styles.macroPct, { color }]}>{goal > 0 ? Math.round(Math.min(value / goal, 1) * 100) : 0}%</Text>
       </ProgressRing>
       <Text style={[styles.macroVal, { color }]}>
         {emoji} {Math.round(value)}g

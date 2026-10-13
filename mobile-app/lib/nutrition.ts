@@ -72,6 +72,11 @@ export function calculateGoals(
   };
 }
 
+/** Round to one decimal so converted values don't print as 81.64663. */
+export function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
 export function kgToLbs(kg: number): number {
   return kg * 2.20462;
 }
@@ -81,10 +86,8 @@ export function lbsToKg(lbs: number): number {
 }
 
 export function cmToFtIn(cm: number): { ft: number; inch: number } {
-  const totalInches = cm / 2.54;
-  const ft = Math.floor(totalInches / 12);
-  const inch = Math.round(totalInches % 12);
-  return { ft, inch };
+  const totalInches = Math.round(cm / 2.54);
+  return { ft: Math.floor(totalInches / 12), inch: totalInches % 12 };
 }
 
 export function ftInToCm(ft: number, inch: number): number {

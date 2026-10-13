@@ -5,9 +5,10 @@ from app.models.enums import ActivityLevel, DismissReason, Goal, MealSource, Sex
 
 class ProfileUpdate(BaseModel):
     display_name: Optional[str] = None
-    height_cm: Optional[float] = None
-    weight_kg: Optional[float] = None
-    age: Optional[int] = None
+    # Same ranges as the app's onboarding; a 0 from an emptied field is refused, not stored.
+    height_cm: Optional[float] = Field(None, ge=100, le=250)
+    weight_kg: Optional[float] = Field(None, ge=30, le=300)
+    age: Optional[int] = Field(None, ge=13, le=120)
     sex: Optional[Sex] = None
     activity_level: Optional[ActivityLevel] = None
     goal: Optional[Goal] = None

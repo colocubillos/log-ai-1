@@ -24,6 +24,7 @@ import {
   ftInToCm,
   kgToLbs,
   lbsToKg,
+  round1,
 } from '../lib/nutrition';
 
 const ACTIVITY_OPTIONS: { value: ActivityLevel; label: string; subtitle: string; emoji: string }[] = [
@@ -71,12 +72,12 @@ export default function Onboarding() {
 
   const weightKg = useMemo(() => {
     if (weightUnit === 'kg') return parseFloat(weightKgInput);
-    return lbsToKg(parseFloat(weightLbsInput));
+    return round1(lbsToKg(parseFloat(weightLbsInput)));
   }, [weightUnit, weightKgInput, weightLbsInput]);
 
   const heightCm = useMemo(() => {
     if (heightUnit === 'cm') return parseFloat(heightCmInput);
-    return ftInToCm(parseFloat(heightFtInput || '0'), parseFloat(heightInInput || '0'));
+    return round1(ftInToCm(parseFloat(heightFtInput || '0'), parseFloat(heightInInput || '0')));
   }, [heightUnit, heightCmInput, heightFtInput, heightInInput]);
 
   const ageNum = parseFloat(age);

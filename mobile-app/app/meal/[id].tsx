@@ -18,6 +18,7 @@ interface Row {
   base: ListMeal['meal_items'][number] | null; // original typed item, passed through on save
   name: string;
   brand: string | null;
+  liquid?: boolean; // drinks are measured in ml (1 ml = 1 g in the prompt)
   fullGrams: number; // grams of the whole portion
   eatenText: string; // grams eaten, as typed
   fraction: number;
@@ -50,7 +51,7 @@ function rowsFromMeal(meal: ListMeal, ep: EpisodeDetail | null): Row[] {
       key: `c${c.index}`, index: c.index, base: null, name: src.dish_name, brand: src.brand,
       fullGrams: full, eatenText: full ? r1(full * fraction) : '', fraction,
       kcal: mi?.calories ?? src.nutrition_consumed.calories, macros: src.nutrition_consumed, source: mi?.nutrition_source ?? src.nutrition_source,
-      removed: !!ep.confirmation && !f,
+      removed: !!ep.confirmation && !f, liquid: !!mi?.is_liquid,
     };
   });
   finals.filter((f) => f.index === null).forEach((f, k) => {
@@ -230,7 +231,7 @@ export default function MealScreen() {
                   style={styles.gramInput} value={r.eatenText} editable={reviewable} placeholder="grams"
                   keyboardType="decimal-pad" onChangeText={(t) => patch(r.key, { eatenText: t.replace(/[^0-9.]/g, '') })}
                 />
-                <Text style={styles.gramUnit}>g eaten{r.index !== null && r.fraction < 1 ? ` (${Math.round(r.fraction * 100)}% of portion)` : ''}</Text>
+                <Text style={styles.gramUnit}>{r.liquid || r.base?.is_liquid ? 'ml' : 'g'} eaten{r.index !== null && r.fraction < 1 ? ` (${Math.round(r.fraction * 100)}% of portion)` : ''}</Text>
               </View>
             </View>
           ))}

@@ -6,6 +6,7 @@ import { PrimaryButton } from '../../components/PrimaryButton';
 import { COLORS } from '../../constants/theme';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../lib/api';
+import { round1 } from '../../lib/nutrition';
 import { computeStreak } from '../../lib/streak';
 
 const GOAL_LABELS: Record<string, string> = {
@@ -58,7 +59,7 @@ export default function Profile() {
 
         <View style={styles.card}>
           <Text style={styles.cardTitle}>🎯 Daily targets</Text>
-          <StatRow label="🔥 Calories" value={`${user.calorie_goal} cal`} />
+          <StatRow label="🔥 Calories" value={`${user.calorie_goal} kcal`} />
           <StatRow label="🥩 Protein" value={`${user.protein_goal_g} g`} />
           <StatRow label="🌾 Carbs" value={`${user.carbs_goal_g} g`} />
           <StatRow label="🥑 Fats" value={`${user.fats_goal_g} g`} />
@@ -67,8 +68,8 @@ export default function Profile() {
         <View style={styles.card}>
           <Text style={styles.cardTitle}>About you</Text>
           <StatRow label="Age" value={`${user.age}`} />
-          <StatRow label="Weight" value={`${user.weight_kg} kg`} />
-          <StatRow label="Height" value={`${user.height_cm} cm`} />
+          <StatRow label="Weight" value={`${round1(user.weight_kg)} kg`} />
+          <StatRow label="Height" value={`${round1(user.height_cm)} cm`} />
           <StatRow label="Sex" value={user.sex === 'male' ? 'Male' : 'Female'} />
         </View>
 

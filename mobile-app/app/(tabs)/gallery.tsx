@@ -61,7 +61,7 @@ export default function Gallery() {
                 {m.meal_items.map((i, k) => (
                   <View key={i.id ?? k} style={styles.itemRow}>
                     <Text style={styles.item} numberOfLines={1}>
-                      {i.dish_name}{i.grams ? ` · ${Math.round(i.grams)} g` : ''}
+                      {i.dish_name}{i.grams ? ` · ${Math.round(i.grams)} ${i.is_liquid ? 'ml' : 'g'}` : ''}
                     </Text>
                     <SourceBadge source={i.nutrition_source} />
                     <Text style={styles.itemKcal}>{Math.round(i.calories ?? 0)}</Text>
