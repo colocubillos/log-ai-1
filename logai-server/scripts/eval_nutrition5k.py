@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import http.client
 import io
 import json
 import re
@@ -182,13 +183,18 @@ def fetch(rel_path: str) -> bytes | None:
     local = CACHE_DIR / rel_path
     if local.exists():
         return local.read_bytes()
-    try:
-        with urllib.request.urlopen(BASE_URL + rel_path, timeout=60) as resp:
-            data = resp.read()
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return None
-        raise
+    for attempt in (1, 2, 3):  # the bucket drops the odd connection
+        try:
+            with urllib.request.urlopen(BASE_URL + rel_path, timeout=60) as resp:
+                data = resp.read()
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+        except (urllib.error.URLError, ConnectionError, http.client.HTTPException):
+            if attempt == 3:
+                raise
     local.parent.mkdir(parents=True, exist_ok=True)
     local.write_bytes(data)
     return data
