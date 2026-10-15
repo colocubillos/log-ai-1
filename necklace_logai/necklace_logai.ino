@@ -23,8 +23,8 @@
 
 const char* ssid = WIFI_SSID;
 const char* password = WIFI_PASSWORD;
-// TODO: replace with the real Railway host once it's known.
-const char* serverUrl = "https://REPLACE-WITH-RAILWAY-HOST/api/v1/uploads";
+// Staging backend on Railway.
+const char* serverUrl = "https://log-ai-1-staging.up.railway.app/api/v1/uploads";
 
 // Identifies this necklace to the FastAPI backend and determines which
 // account its photos are attributed to. Required — the server returns 401
@@ -34,7 +34,7 @@ const char* serverUrl = "https://REPLACE-WITH-RAILWAY-HOST/api/v1/uploads";
 const char* deviceKey = DEVICE_KEY;
 
 // Time between photos, in milliseconds.
-#define PHOTO_INTERVAL_MS 10000
+#define PHOTO_INTERVAL_MS 5000
 
 // Camera pin map — taken from the official Seeed XIAO ESP32S3 Sense example.
 // Do not change: these are fixed by the board's hardware.
