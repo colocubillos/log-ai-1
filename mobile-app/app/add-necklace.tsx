@@ -12,31 +12,22 @@ export default function AddNecklace() {
   const router = useRouter();
   const { token } = useAuth();
   const [name, setName] = useState('My necklace');
-  const [key, setKey] = useState<string | null>(null);
+  const [code, setCode] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
 
   const create = async () => {
     if (!token) return;
     setBusy(true);
     setError(null);
     try {
-      const r = await api.createDevice(token, name.trim() || 'My necklace');
-      setKey(r.device_key);
+      const r = await api.createClaimCode(token, name.trim() || 'My necklace');
+      setCode(r.code);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not create the key');
+      setError(e instanceof Error ? e.message : 'Could not create the code');
     } finally {
       setBusy(false);
     }
-  };
-
-  // ponytail: web clipboard only; on a phone the key is selectable text
-  const copy = async () => {
-    try {
-      await (globalThis as any).navigator?.clipboard?.writeText(key);
-      setCopied(true);
-    } catch {}
   };
 
   return (
@@ -49,23 +40,25 @@ export default function AddNecklace() {
         <View style={{ width: 26 }} />
       </View>
       <ScrollView contentContainerStyle={styles.content}>
-        {!key ? (
+        {!code ? (
           <>
             <Text style={styles.body}>
-              This makes a private key that links one necklace to your account. Meals the necklace sees will show up here.
+              This makes a setup code that links one necklace to your account. Meals the necklace sees will show up here.
             </Text>
             <Text style={styles.label}>Name</Text>
             <TextInput style={styles.input} value={name} onChangeText={setName} maxLength={40} />
             {error && <Text style={styles.error}>{error}</Text>}
-            <PrimaryButton label="Create necklace key" onPress={create} loading={busy} />
+            <PrimaryButton label="Get setup code" onPress={create} loading={busy} />
           </>
         ) : (
           <>
-            <Text style={styles.body}>Your key is below. It is shown only once, so copy it now.</Text>
-            <Text selectable style={styles.key}>{key}</Text>
-            <PrimaryButton label={copied ? 'Copied' : 'Copy key'} variant="outline" onPress={copy} />
+            <Text style={styles.body}>Your setup code is below. It works once and expires in 10 minutes.</Text>
+            <Text selectable style={styles.key}>{code}</Text>
             <Text style={styles.body}>
-              Next: whoever sets up the necklace pastes this key into its settings file and loads it onto the necklace. Do not share it.
+              1. Power on the necklace.{'\n'}
+              2. On your phone, open WiFi settings and join the network called LogAI-Setup.{'\n'}
+              3. A setup page opens. Pick your home WiFi, type its password and this code, then tap Connect.{'\n'}
+              Your phone has no internet while joined to LogAI-Setup, so remember the code first.
             </Text>
             <PrimaryButton label="Done" onPress={() => router.back()} />
           </>
@@ -100,8 +93,10 @@ const styles = StyleSheet.create({
     color: COLORS.text,
   },
   key: {
-    fontSize: 15,
-    fontWeight: '600',
+    fontSize: 32,
+    fontWeight: '800',
+    letterSpacing: 6,
+    textAlign: 'center',
     color: COLORS.text,
     backgroundColor: COLORS.card,
     borderWidth: 1,

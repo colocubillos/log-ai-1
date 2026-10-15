@@ -1,15 +1,19 @@
 /*
  * log.ai necklace — WiFi firmware (Seeed XIAO ESP32-S3 Sense)
  * -----------------------------------------------------------
- * This is the firmware currently flashed on the collar.
- *
  * Every PHOTO_INTERVAL_MS the collar takes a JPEG photo and POSTs it to the
  * Railway backend (`/api/v1/uploads`) as multipart/form-data, field name "photo".
  * The server runs the AI food detection — the collar does no processing.
  *
- * SETUP: copy `secrets.example.h` to `secrets.h` (same folder) and fill in the
- * WiFi network the collar should join (usually a phone's Personal Hotspot —
- * must be 2.4 GHz) and the device key. `secrets.h` is gitignored.
+ * SETUP FROM A PHONE (no per-user flashing): on first boot the collar opens a WiFi
+ * network called "LogAI-Setup". Join it on a phone, a setup page opens, pick the home
+ * WiFi (2.4 GHz, e.g. a Personal Hotspot), type its password and the setup code from
+ * the app (Profile > Add necklace). The collar trades the code for its own device key
+ * and keeps WiFi + key in flash. Hold the BOOT button while powering on (5 s) to wipe
+ * them and set up again.
+ *
+ * OPTIONAL BAKED-IN SETUP: a gitignored `secrets.h` defining WIFI_SSID, WIFI_PASSWORD
+ * and DEVICE_KEY is used when nothing has been saved yet (see `secrets.example.h`).
  *
  * Alternative: `../necklace_logai_ble/` streams photos over Bluetooth LE to a
  * phone relay page instead of using WiFi (experimental, not in use).
@@ -19,19 +23,26 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
-#include "secrets.h"  // defines WIFI_SSID, WIFI_PASSWORD, and DEVICE_KEY
+#include <Preferences.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#if __has_include("secrets.h")
+#include "secrets.h"  // optional: WIFI_SSID, WIFI_PASSWORD, DEVICE_KEY
+#endif
+#ifndef WIFI_SSID
+#define WIFI_SSID ""
+#define WIFI_PASSWORD ""
+#endif
+#ifndef DEVICE_KEY
+#define DEVICE_KEY ""
+#endif
 
-const char* ssid = WIFI_SSID;
-const char* password = WIFI_PASSWORD;
 // Staging backend on Railway.
-const char* serverUrl = "https://log-ai-1-staging.up.railway.app/api/v1/uploads";
+const char* serverBase = "https://log-ai-1-staging.up.railway.app";
 
-// Identifies this necklace to the FastAPI backend and determines which
-// account its photos are attributed to. Required — the server returns 401
-// without it. Generate one with:
-//   cd logai-server && .venv/bin/python -m scripts.seed_device_key --user-id <uuid>
-// and paste the printed key into secrets.h as DEVICE_KEY.
-const char* deviceKey = DEVICE_KEY;
+// Saved in flash by the setup page (or taken from secrets.h).
+String ssid, password, deviceKey;
+Preferences prefs;
 
 // Time between photos, in milliseconds.
 #define PHOTO_INTERVAL_MS 5000
@@ -105,15 +116,124 @@ bool initCamera() {
   return true;
 }
 
-void connectWiFi() {
-  WiFi.begin(ssid, password);
+bool connectWiFi(const String& id, const String& pw, int seconds) {
+  WiFi.begin(id.c_str(), pw.c_str());
   Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
+  for (int i = 0; i < seconds * 2 && WiFi.status() != WL_CONNECTED; i++) {
     delay(500);
     Serial.print(".");
   }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("\nWiFi failed");
+    return false;
+  }
   Serial.println("\nWiFi connected!");
   Serial.println(WiFi.localIP());
+  return true;
+}
+
+// ---- setup page (runs only when the collar has no saved WiFi/key) ----
+
+WebServer web(80);
+DNSServer dns;
+
+String esc(const String& v) {
+  String o;
+  for (size_t i = 0; i < v.length(); i++) {
+    char c = v[i];
+    if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;";
+    else if (c == '&') o += "&amp;";
+    else if (c == '"') o += "&quot;";
+    else o += c;
+  }
+  return o;
+}
+
+String page(const String& body) {
+  return "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+         "<body style='font-family:sans-serif;max-width:420px;margin:24px auto;padding:0 16px'>"
+         "<h2>log.ai necklace setup</h2>" + body + "</body>";
+}
+
+void handleRoot() {
+  int n = WiFi.scanNetworks();
+  String opts;
+  for (int i = 0; i < n; i++) opts += "<option value=\"" + esc(WiFi.SSID(i)) + "\">";
+  String f = "<form method=post action=/save>"
+             "<p>WiFi name (2.4 GHz)<br><input name=s list=n required style='width:100%;font-size:18px'>"
+             "<datalist id=n>" + opts + "</datalist></p>"
+             "<p>WiFi password<br><input name=p type=password style='width:100%;font-size:18px'></p>"
+             "<p>Setup code from the app<br><input name=c autocapitalize=characters style='width:100%;font-size:18px'></p>"
+             "<button style='font-size:18px;padding:10px 20px'>Connect</button></form>";
+  web.send(200, "text/html", page(f));
+}
+
+// Trade the setup code for a device key. Returns "" on failure and sets err.
+String claimKey(const String& code, String& err) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.begin(client, String(serverBase) + "/api/v1/devices/claim");
+  http.setTimeout(20000);
+  http.addHeader("Content-Type", "application/json");
+  int httpCode = http.POST("{\"code\":\"" + code + "\"}");
+  String resp = http.getString();
+  http.end();
+  if (httpCode != 200) {
+    err = httpCode == 404 ? "That code is wrong or expired. Get a new one in the app." : "Server error " + String(httpCode);
+    return "";
+  }
+  int a = resp.indexOf("\"device_key\":\"");
+  if (a < 0) { err = "Unexpected server answer"; return ""; }
+  a += 14;
+  return resp.substring(a, resp.indexOf('"', a));
+}
+
+void handleSave() {
+  String s = web.arg("s"), p = web.arg("p"), c = web.arg("c");
+  c.trim();
+  c.toUpperCase();
+  if (!connectWiFi(s, p, 20)) {
+    web.send(200, "text/html", page("<p>Could not join that WiFi. Check the name and password, and that it is 2.4 GHz.</p><p><a href=/>Try again</a></p>"));
+    return;
+  }
+  String key = deviceKey;
+  if (c.length() > 0) {
+    String err;
+    key = claimKey(c, err);
+    if (key.length() == 0) {
+      WiFi.disconnect();
+      web.send(200, "text/html", page("<p>" + esc(err) + "</p><p><a href=/>Try again</a></p>"));
+      return;
+    }
+  }
+  if (key.length() == 0) {
+    web.send(200, "text/html", page("<p>Enter the setup code from the app.</p><p><a href=/>Try again</a></p>"));
+    return;
+  }
+  prefs.putString("ssid", s);
+  prefs.putString("pass", p);
+  prefs.putString("key", key);
+  web.send(200, "text/html", page("<p>Done. The necklace is restarting and will start sending photos. You can close this page and rejoin your normal WiFi.</p>"));
+  delay(2000);
+  ESP.restart();
+}
+
+void runSetupPortal() {
+  Serial.println("Setup mode: join WiFi 'LogAI-Setup'");
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("LogAI-Setup");
+  dns.start(53, "*", WiFi.softAPIP());  // any address opens the setup page
+  web.on("/", HTTP_GET, handleRoot);
+  web.on("/save", HTTP_POST, handleSave);
+  web.onNotFound(handleRoot);
+  web.begin();
+  while (true) {
+    dns.processNextRequest();
+    web.handleClient();
+    delay(5);
+  }
 }
 
 void sendPhoto() {
@@ -135,13 +255,13 @@ void sendPhoto() {
   WiFiClientSecure client;
   client.setInsecure();  // Railway uses HTTPS; skip cert verification on ESP32
   HTTPClient http;
-  http.begin(client, serverUrl);
+  http.begin(client, String(serverBase) + "/api/v1/uploads");
   http.setTimeout(30000);
 
   String boundary = "----logai";
   String contentType = "multipart/form-data; boundary=" + boundary;
   http.addHeader("Content-Type", contentType);
-  http.addHeader("Authorization", String("Bearer ") + deviceKey);
+  http.addHeader("Authorization", "Bearer " + deviceKey);
 
   String bodyStart = "--" + boundary + "\r\n";
   bodyStart += "Content-Disposition: form-data; name=\"photo\"; filename=\"photo.jpg\"\r\n";
@@ -175,8 +295,26 @@ void setup() {
   Serial.begin(115200);
   delay(2000);
   Serial.println("Starting log.ai necklace...");
+
+  prefs.begin("logai", false);
+  // Hold BOOT (GPIO0) for 5 s at power-on to forget WiFi + key and run setup again.
+  pinMode(0, INPUT_PULLUP);
+  if (digitalRead(0) == LOW) {
+    delay(5000);
+    if (digitalRead(0) == LOW) {
+      prefs.clear();
+      Serial.println("Settings cleared");
+    }
+  }
+  ssid = prefs.getString("ssid", WIFI_SSID);
+  password = prefs.getString("pass", WIFI_PASSWORD);
+  deviceKey = prefs.getString("key", DEVICE_KEY);
+
+  if (ssid.length() == 0 || deviceKey.length() == 0) runSetupPortal();  // never returns
+
   initCamera();
-  connectWiFi();
+  // Saved WiFi unreachable (moved house, hotspot off): fall back to setup after a minute.
+  if (!connectWiFi(ssid, password, 60)) runSetupPortal();
 }
 
 void loop() {

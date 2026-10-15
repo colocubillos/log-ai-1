@@ -169,9 +169,9 @@ async function request<T>(path: string, options: RequestInit = {}, token?: strin
 }
 
 export const api = {
-  createDevice(token: string, device_name: string) {
-    return request<{ id: string; device_name: string; device_key: string }>(
-      '/api/v1/devices',
+  createClaimCode(token: string, device_name: string) {
+    return request<{ code: string; expires_in: number }>(
+      '/api/v1/devices/claim-code',
       { method: 'POST', body: JSON.stringify({ device_name }) },
       token
     );
