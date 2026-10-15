@@ -79,6 +79,12 @@ export default function Profile() {
           onPress={() => router.push('/edit-profile')}
           style={{ marginTop: 8 }}
         />
+        <PrimaryButton
+          label="Add necklace"
+          variant="outline"
+          onPress={() => router.push('/add-necklace')}
+          style={{ marginTop: 8 }}
+        />
         <PrimaryButton label="Log out" onPress={onLogout} loading={loggingOut} style={styles.logoutButton} />
       </ScrollView>
     </SafeAreaView>

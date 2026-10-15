@@ -169,6 +169,13 @@ async function request<T>(path: string, options: RequestInit = {}, token?: strin
 }
 
 export const api = {
+  createDevice(token: string, device_name: string) {
+    return request<{ id: string; device_name: string; device_key: string }>(
+      '/api/v1/devices',
+      { method: 'POST', body: JSON.stringify({ device_name }) },
+      token
+    );
+  },
   getProfile(token: string) {
     return request<StagingProfile>('/api/v1/profiles/me', { method: 'GET' }, token);
   },
