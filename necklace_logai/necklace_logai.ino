@@ -321,6 +321,9 @@ int sendPhoto() {
     Serial.println("Server: " + response);
     if (response.indexOf("\"eating\":true") >= 0) result = 1;
     else if (response.indexOf("\"eating\":false") >= 0) result = 0;
+    // A server without the eating answer (older backend) can't tell us:
+    // track, so meals are still logged exactly as before.
+    else if (response.indexOf("\"eating\"") < 0) result = 1;
   } else {
     Serial.println("Server error: " + String(httpCode));
     Serial.println("Server response: " + http.getString());
