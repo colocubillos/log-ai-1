@@ -19,3 +19,13 @@ def _no_nutrition_lookup_network(monkeypatch):
 
     monkeypatch.setattr(nutrition_lookup, "embed_texts", lambda texts: [[0.0] for _ in texts])
     monkeypatch.setattr(nutrition_lookup, "match_food", lambda vector, brand=None, k=5: [])
+
+
+@pytest.fixture(autouse=True)
+def _no_live_meal_network(monkeypatch):
+    """Upload tests exercise _process_photo; the live-meal refresh it kicks off
+    would otherwise reach Supabase/OpenAI. Tests of the live meal itself call
+    app.services.episodes.update_live_meal directly, or patch this again."""
+    from app.routers import uploads
+
+    monkeypatch.setattr(uploads, "update_live_meal", lambda episode_id: None)

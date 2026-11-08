@@ -171,3 +171,31 @@ def test_openapi_documents_pipeline_as_a_form_field():
     assert set(schema["properties"]) == {"photo", "pipeline"}
     assert schema["properties"]["pipeline"]["enum"] == ["legacy", "episode"]
     assert schema["properties"]["pipeline"]["default"] == "legacy"
+
+
+# --- `eating` in the response: the necklace switches to tracking on true ------
+
+@pytest.mark.parametrize("gate_answer", [True, False])
+def test_necklace_upload_answers_eating_in_the_response(mocks, gate_answer):
+    mocks["gate"].return_value = gate_answer
+    response = _post({"Authorization": f"Bearer {DEVICE_KEY.decode()}"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["eating"] is gate_answer
+    # The gate ran once, in the request; the background task reused its answer.
+    mocks["gate"].assert_called_once()
+    assert mocks["handle"].call_args.args[3] is gate_answer
+
+
+def test_gate_failure_answers_null_and_background_retries_it(mocks):
+    mocks["gate"].side_effect = [RuntimeError("openai down"), True]
+    response = _post({"Authorization": f"Bearer {DEVICE_KEY.decode()}"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["eating"] is None
+    assert mocks["gate"].call_count == 2
+    assert mocks["handle"].call_args.args[3] is True
+
+
+def test_legacy_upload_has_no_eating_answer(mocks):
+    assert _post(_jwt_headers()).json()["eating"] is None

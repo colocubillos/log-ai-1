@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     episode_max_minutes: int = 75
     episode_max_frames: int = 7
     episode_min_frames: int = 4
+    # Live meal: while an episode is open, a provisional meal (state=active)
+    # is written from the frames so far, so the dashboard shows food within
+    # seconds instead of after the episode closes. Re-analyzed on frame 1, 3,
+    # 6, 12, 24, ... (see episodes.should_refresh_live); finalize replaces it.
+    live_meal_enabled: bool = True
+    live_meal_max_frames: int = 3
     # Comma-separated, first entry is the primary provider whose result
     # becomes the episode's primary_analysis_id; the rest run as shadows.
     analysis_providers: str = "openai,gemini"

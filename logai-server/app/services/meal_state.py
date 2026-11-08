@@ -304,6 +304,12 @@ def log_episode_meal(episode: dict, items: list[dict]) -> str | None:
     if meal_id:
         meal_id = str(meal_id)
         replace_meal_items(meal_id, items)
+        # A live meal (written while the episode was open) is still `active`;
+        # the final analysis closes it. Idempotent for confirm edits.
+        sb.table("meals").update({
+            "state": MealState.CLOSED,
+            "closed_at": episode.get("closed_at") or episode.get("last_food_at") or episode.get("opened_at"),
+        }).eq("id", meal_id).eq("state", MealState.ACTIVE).execute()
     else:
         opened_at = episode.get("opened_at")
         meal = sb.table("meals").insert({
@@ -343,3 +349,93 @@ def log_episode_meal(episode: dict, items: list[dict]) -> str | None:
 
     refresh_daily_quietly(episode["user_id"], episode["opened_at"])
     return meal_id
+
+
+# --- live meals (provisional, while an episode is still open) -----------------
+
+def live_item_payload(item: dict) -> dict:
+    """A live-meal item counts what is on the plate (the full portion): the
+    eaten share is unknown until the episode closes, and an early frame would
+    otherwise read as ~0 kcal. The final analysis replaces it with the eaten
+    share."""
+    full = item.get("nutrition_full_portion") or item.get("nutrition_consumed") or {}
+    return episode_item_payload({
+        **item,
+        "consumed_fraction": 1.0,
+        "nutrition_consumed": full,
+        "consumed_confidence": item.get("consumed_confidence") or 0.5,
+    })
+
+
+def log_live_meal(episode: dict, items: list[dict]) -> str | None:
+    """Create or update an open episode's provisional meal (state=active).
+
+    Only ever writes while the episode is still `open`: the link is a
+    conditional update on state=open and meal_id null, and an update re-checks
+    the state first, so a live write never lands on a finalized meal (finalize
+    runs EPISODE_IDLE_MINUTES after the last food frame, long after the last
+    live write). Returns the meal id, or None when the episode is no longer
+    open / the link lost a race."""
+    sb = get_supabase_client()
+    current = (
+        sb.table("eating_episodes").select("id, state, meal_id")
+        .eq("id", episode["id"]).limit(1).execute()
+    )
+    row = current.data[0] if current is not None and current.data else None
+    if row is None or row.get("state") != EpisodeState.OPEN:
+        return None
+
+    meal_id = row.get("meal_id")
+    if meal_id:
+        meal_id = str(meal_id)
+        replace_meal_items(meal_id, items)
+    else:
+        meal = sb.table("meals").insert({
+            "user_id": episode["user_id"],
+            "state": MealState.ACTIVE,
+            "source": episode.get("source") or MealSource.NECKLACE,
+            "started_at": episode.get("opened_at"),
+        }).execute()
+        meal_id = str(meal.data[0]["id"])
+        try:
+            for item in items:
+                _insert_meal_item(meal_id, item)
+            _recalculate_meal_totals(meal_id)
+            linked = (
+                sb.table("eating_episodes")
+                .update({"meal_id": meal_id})
+                .eq("id", episode["id"])
+                .is_("meal_id", "null")
+                .eq("state", EpisodeState.OPEN)
+                .execute()
+            )
+        except Exception:
+            try:
+                soft_delete_meal(meal_id)
+            except Exception as cleanup:  # noqa: BLE001
+                logger.error("Episode %s: live meal rollback failed: %s", episode["id"], type(cleanup).__name__)
+            raise
+        if not (linked.data if linked is not None else None):
+            soft_delete_meal(meal_id)
+            return None
+    try:
+        sb.table("photos").update({"meal_id": meal_id}).eq("episode_id", episode["id"]).execute()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Episode %s: pointing photos at live meal failed: %s", episode["id"], type(e).__name__)
+    refresh_daily_quietly(episode["user_id"], episode["opened_at"])
+    return meal_id
+
+
+def drop_live_meal(episode: dict) -> None:
+    """The episode turned out not to be a meal (too few frames, or the final
+    analysis says the wearer was not eating): soft-delete its live meal and
+    unlink it, so a later manual confirm creates a fresh meal instead of
+    editing a deleted one."""
+    meal_id = episode.get("meal_id")
+    if not meal_id:
+        return
+    sb = get_supabase_client()
+    soft_delete_meal(str(meal_id))
+    sb.table("eating_episodes").update({"meal_id": None}).eq("id", episode["id"]).eq("meal_id", str(meal_id)).execute()
+    sb.table("photos").update({"meal_id": None}).eq("meal_id", str(meal_id)).execute()
+    refresh_daily_quietly(episode["user_id"], episode["opened_at"])
