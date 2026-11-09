@@ -71,6 +71,11 @@ Preferences prefs;
 #define MOUTH_EDGE motion::MOUTH_TOP
 // 1 = also log every trigger even during cooldown (tuning).
 #define LOG_ALL_EVENTS 1
+// 1 = bench test: no WiFi/setup, triggers are only logged (no photo sent).
+// Build with: arduino-cli compile --build-property "compiler.cpp.extra_flags=-DOFFLINE_TEST=1" ...
+#ifndef OFFLINE_TEST
+#define OFFLINE_TEST 0
+#endif
 
 // Camera pin map — taken from the official Seeed XIAO ESP32S3 Sense example.
 // Do not change: these are fixed by the board's hardware.
@@ -362,6 +367,16 @@ motion::Event watchFrame() {
   if (err != ESP_OK || out.width != SMALL_W || out.height != SMALL_H) return motion::Event::None;
   motion::Config c = motionConfig();
   motion::toGrid(smallRgb, SMALL_W, SMALL_H, grid, c.width, c.height);
+#if OFFLINE_TEST
+  // Raw grid for laptop replay/tuning (necklace_logai/tests/replay.cpp).
+  static const char* hx = "0123456789abcdef";
+  char line[3 + motion::MAX_W * motion::MAX_H * 2];
+  int k = 0;
+  line[k++] = 'G'; line[k++] = ' ';
+  for (int i = 0; i < c.width * c.height; i++) { line[k++] = hx[grid[i] >> 4]; line[k++] = hx[grid[i] & 15]; }
+  line[k] = 0;
+  Serial.println(line);
+#endif
   return detector.update(grid);
 }
 
@@ -393,7 +408,11 @@ void loopWatch() {
   if (e == motion::Event::Rise || e == motion::Event::Near) {
     bool cooling = millis() < cooldownUntil;
     if (LOG_ALL_EVENTS || !cooling) Serial.printf("EVENT %s%s\n", motion::name(e), cooling ? " (ignored, cooldown)" : "");
-    if (!cooling) {
+    if (!cooling && OFFLINE_TEST) {
+      Serial.println("TRIGGER (offline test: a photo would be sent now)");
+      cooldownUntil = millis() + 2000;
+      detector.reset();
+    } else if (!cooling) {
       delay(TRIGGER_PHOTO_DELAY_MS);
       Serial.println("CHECK: is this eating?");
       int r = sendPhoto();
@@ -434,6 +453,12 @@ void setup() {
   delay(2000);
   Serial.println("Starting log.ai necklace...");
 
+#if OFFLINE_TEST
+  Serial.println("OFFLINE TEST: motion only, nothing is sent");
+  initCamera();
+  smallRgb = (uint8_t*)heap_caps_malloc(SMALL_W * SMALL_H * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return;
+#endif
   prefs.begin("logai", false);
   // Hold BOOT (GPIO0) for 5 s at power-on to forget WiFi + key and run setup again.
   pinMode(0, INPUT_PULLUP);

@@ -77,6 +77,14 @@ static void nearScene(uint8_t* g, int f) {  // a cup right in front of the lens
   if (f >= 25 && f < 30) memset(g, 30 + (f % 3), W * H);
 }
 
+// A rising hand after which the camera now points elsewhere (scene changed).
+static void sceneChangeBite(uint8_t* g, int f) {
+  scene(g, f >= 28 ? 5 : 0, f);
+  for (int i = 0; f >= 28 && i < W * H; i++) g[i] = (uint8_t)(g[i] / 2 + 10);
+  int t = f - 20;
+  if (t >= 0 && t < 8) blob(g, 9, 14 - t * 2);
+}
+
 static void stillScene(uint8_t* g, int f) { scene(g, 0, f); }
 
 static void threeBites(uint8_t* g, int f) {  // bites ~3 s apart
@@ -91,7 +99,15 @@ int main() {
   { Detector d; Counts c = run(d, 60, downScene); check("hand going down: no rise", c.rise == 0); }
   { Detector d; Counts c = run(d, 60, sidewaysScene); check("hand crossing sideways: no rise", c.rise == 0); }
   { Detector d; Counts c = run(d, 60, walkScene); check("whole scene moving: no rise, camera-moved", c.rise == 0 && c.moved > 0); }
-  { Detector d; Counts c = run(d, 60, nearScene); check("lens covered up close: near", c.near_ >= 1 && c.rise == 0); }
+  { Detector d; Counts c = run(d, 60, nearScene); check("lens covered up close: no bite (near off)", c.near_ == 0 && c.rise == 0); }
+  {
+    motion::Config cfg;
+    cfg.nearEnabled = true;
+    Detector d(cfg);
+    Counts c = run(d, 60, nearScene);
+    check("near enabled: lens covered fires near", c.near_ >= 1 && c.rise == 0);
+  }
+  { Detector d; Counts c = run(d, 60, sceneChangeBite); check("hand rises but scene does not come back: no bite", c.rise == 0); }
   { Detector d; Counts c = run(d, 90, threeBites); check("three bites: three rises", c.rise == 3); }
 
   {  // camera mounted upside down: mouth at the bottom edge of the image
