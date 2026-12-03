@@ -1,0 +1,21 @@
+{
+  "cli": { "version": ">= 16.0.0", "appVersionSource": "remote" },
+  "build": {
+    "base": {
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://log-ai-1-staging.up.railway.app",
+        "EXPO_PUBLIC_SUPABASE_URL": "https://qpypybqylsltgroyfjva.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "PASTE_ANON_KEY"
+      }
+    },
+    "preview": {
+      "extends": "base",
+      "distribution": "internal"
+    },
+    "production": {
+      "extends": "base",
+      "autoIncrement": true
+    }
+  },
+  "submit": { "production": {} }
+}

@@ -85,6 +85,12 @@ export default function Profile() {
           onPress={() => router.push('/add-necklace')}
           style={{ marginTop: 8 }}
         />
+        <PrimaryButton
+          label="Connect by Bluetooth"
+          variant="outline"
+          onPress={() => router.push('/necklace-live')}
+          style={{ marginTop: 8 }}
+        />
         <PrimaryButton label="Log out" onPress={onLogout} loading={loggingOut} style={styles.logoutButton} />
       </ScrollView>
     </SafeAreaView>

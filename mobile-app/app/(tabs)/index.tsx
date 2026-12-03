@@ -142,9 +142,10 @@ export default function Dashboard() {
                   <Text style={styles.mealName} numberOfLines={1}>{mealName(meal)}</Text>
                   <Text style={styles.mealTime}>
                     {new Date(meal.started_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
+                    {meal.state === 'active' ? <Text style={styles.live}>  ● Eating now · updating</Text> : null}
                   </Text>
                 </View>
-                <Text style={styles.mealKcal}>{Math.round(mealKcal(meal))} kcal</Text>
+                <Text style={styles.mealKcal}>{meal.state === 'active' ? '~' : ''}{Math.round(mealKcal(meal))} kcal</Text>
               </TouchableOpacity>
             ))
           )}
@@ -365,6 +366,7 @@ const styles = StyleSheet.create({
   },
   mealName: { fontSize: 15, fontWeight: '600', color: COLORS.text },
   mealTime: { fontSize: 12, color: COLORS.textMuted, marginTop: 2 },
+  live: { fontSize: 12, fontWeight: '700', color: COLORS.accent },
   mealKcal: { fontSize: 15, fontWeight: '700', color: COLORS.text },
   fab: {
     position: 'absolute',

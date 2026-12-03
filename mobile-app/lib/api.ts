@@ -72,6 +72,8 @@ export interface StagingMealItem {
 export interface StagingMeal {
   id: string;
   started_at: string;
+  /** 'active' = live meal: the wearer is still eating, numbers are a plate estimate that updates. */
+  state?: string;
   total_calories: number | null;
   meal_items: StagingMealItem[];
 }
@@ -193,6 +195,17 @@ export const api = {
   },
   getLastUpload(token: string) {
     return request<{ last_upload_at: string | null }>('/api/v1/uploads/latest', { method: 'GET' }, token);
+  },
+  /** A necklace frame relayed by the phone: same eating-episode pipeline as the WiFi necklace. */
+  uploadNecklacePhoto(token: string, photo: Blob) {
+    const fd = new FormData();
+    fd.append('photo', photo, 'necklace.jpg');
+    fd.append('pipeline', 'episode');
+    return request<{ status: string; photo_id: string; pipeline: string; eating: boolean | null }>(
+      '/api/v1/uploads',
+      { method: 'POST', body: fd },
+      token
+    );
   },
   getEpisode(token: string, id: string) {
     return request<EpisodeDetail>(`/api/v1/episodes/${id}`, { method: 'GET' }, token);
