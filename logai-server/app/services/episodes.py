@@ -36,7 +36,13 @@ from app.services.episode_analysis import (
     analyze_all,
     model_for,
 )
-from app.services.meal_state import episode_item_payload, log_episode_meal
+from app.services.meal_state import (
+    drop_live_meal,
+    episode_item_payload,
+    live_item_payload,
+    log_episode_meal,
+    log_live_meal,
+)
 from app.services.nutrition_lookup import ground_items
 from app.utils.storage import MEAL_PHOTOS_BUCKET
 
@@ -350,6 +356,65 @@ def select_sampled_photos(episode_id: str, k: int | None = None) -> list[str]:
     return [candidates[i]["id"] for i in sample_indexes(len(candidates), k)]
 
 
+# --- live meal -----------------------------------------------------------------
+
+def should_refresh_live(frame_count: int) -> bool:
+    """Re-analyze an open episode on frame 1 (first estimate within seconds),
+    then 3, 6, 12, 24, 48, ...: a quick first answer, a few refinements early
+    on, and a handful of calls over a long meal instead of one per frame."""
+    if frame_count == 1:
+        return True
+    if frame_count < 3 or frame_count % 3:
+        return False
+    q = frame_count // 3
+    return q & (q - 1) == 0
+
+
+def update_live_meal(episode_id: str, run_analysis: "AnalysisRunner | None" = None) -> str | None:
+    """Write the provisional meal for an open episode from its sharpest
+    frames so far (primary provider only, no shadow). Returns the meal id,
+    or None when nothing was written (disabled, not due, not open, analysis
+    failed or found no items). Never raises: the frame is already stored and
+    the final analysis still runs when the episode closes."""
+    if not settings.live_meal_enabled:
+        return None
+    try:
+        episode = get_episode(episode_id)
+        if episode is None or episode.get("state") != EpisodeState.OPEN:
+            return None
+        frame_count = int(episode.get("frame_count") or 0)
+        if not should_refresh_live(frame_count):
+            return None
+        providers = _configured_providers()[:1]
+        if not providers:
+            return None
+        sb = get_supabase_client()
+        sampled = select_sampled_photos(episode_id, k=settings.live_meal_max_frames)
+        frames = load_frames(sb, _sampled_photo_rows(sb, sampled))
+        if not frames:
+            return None
+        runner = analyze_all if run_analysis is None else run_analysis
+        brand_hint = episode.get("brand_hint")
+        result = runner(frames, providers, frame_count or None, brand_hint).get(providers[0])
+        if not isinstance(result, EpisodeAnalysis) or not result.items:
+            logger.info("Episode %s: live analysis produced nothing (%s)", episode_id, type(result).__name__)
+            return None
+        grounded = ground_items([it.model_dump() for it in result.items], brand_hint)
+        meal_id = log_live_meal(episode, [live_item_payload(it) for it in grounded])
+        logger.info("Episode %s: live meal %s at frame %d (%d item(s))", episode_id, meal_id, frame_count, len(grounded))
+        return meal_id
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Episode %s: live meal update failed: %s", episode_id, type(e).__name__)
+        return None
+
+
+def _drop_live_meal_quietly(episode: dict) -> None:
+    try:
+        drop_live_meal(episode)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Episode %s: dropping live meal failed: %s", episode.get("id"), type(e).__name__)
+
+
 # --- finalization --------------------------------------------------------------
 
 Frame = tuple[datetime, bytes]
@@ -478,6 +543,7 @@ def finalize_episode(
         if not res.data:
             return None
         logger.info("Episode %s dismissed: %s frame(s)", episode_id, episode.get("frame_count"))
+        _drop_live_meal_quietly(res.data[0])
         return res.data[0]
 
     sampled = select_sampled_photos(episode_id)
@@ -560,6 +626,9 @@ def finalize_episode(
     # episode_confirmations, so eval ground truth stays human-only. A failure
     # leaves the episode analyzed with no meal; a manual confirm creates it.
     items = verdict.parsed()["items"]
+    if not (verdict.wearer_eating and items):
+        # A live meal shown while the episode was open was a false alarm.
+        _drop_live_meal_quietly(analyzed)
     if verdict.wearer_eating and items:
         payload = [episode_item_payload(item) for item in items]
         # One retry: a transient DB error otherwise costs the wearer the meal

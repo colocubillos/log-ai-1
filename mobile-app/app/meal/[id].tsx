@@ -207,7 +207,7 @@ export default function MealScreen() {
             <View style={{ flex: 1 }}>
               <Text style={styles.time}>{new Date(meal.started_at).toLocaleString()}</Text>
               <Text style={styles.state}>
-                {pendingReview ? 'Auto-logged · Review' : ep?.state === 'confirmed' ? 'Confirmed' : meal.source === 'manual' ? 'Typed meal' : ''}
+                {meal.state === 'active' ? '● Eating now · estimate updates until you finish' : pendingReview ? 'Auto-logged · Review' : ep?.state === 'confirmed' ? 'Confirmed' : meal.source === 'manual' ? 'Typed meal' : ''}
               </Text>
               <Text style={styles.total}>{Math.round(total)} kcal</Text>
             </View>

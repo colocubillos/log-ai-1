@@ -603,7 +603,11 @@ def test_confirm_replaces_auto_logged_items_without_adding_a_meal(sb):
     delete = sb.one("meal_items", "delete")
     assert delete.filter("in_") == ("id", OLD_ITEM_IDS)
     assert sb.queries.index(delete) > sb.queries.index(sb.one("meal_items", "insert"))
-    assert sb.one("meals", "update").eq("id") == MEAL_ID
+    totals, close_live = sb.of("meals", "update")
+    assert totals.eq("id") == MEAL_ID and "total_calories" in totals.payload
+    # A still-active live meal is closed; already-closed meals are untouched.
+    assert close_live.eq("id") == MEAL_ID and close_live.eq("state") == "active"
+    assert close_live.payload["state"] == "closed"
     # No re-link, no photo update: the meal id never changes.
     assert [q.payload for q in sb.of("eating_episodes", "update")] == [{"state": "confirmed"}]
     assert sb.of("photos", "update") == []

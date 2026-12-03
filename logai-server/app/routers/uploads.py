@@ -12,7 +12,13 @@ from app.core.security import get_current_user, resolve_upload_auth
 from app.core.supabase import get_supabase_client
 from app.services.image import strip_exif_and_compress, upload_to_storage, sharpness_score
 from app.services.analysis import analyze_food, check_food_present
-from app.services.episodes import handle_frame, finalize_episode
+from app.services.episodes import (
+    ACTION_ATTACHED,
+    ACTION_OPENED,
+    finalize_episode,
+    handle_frame,
+    update_live_meal,
+)
 from app.services.meal_state import find_or_create_meal
 from app.services.nutrition import refresh_daily
 from app.models.enums import PhotoStatus
@@ -35,7 +41,14 @@ UPLOAD_DESCRIPTION = (
 )
 
 
-def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str, use_episodes: bool):
+def _process_photo(
+    photo_id: str,
+    user_id: str,
+    compressed: bytes,
+    source: str,
+    use_episodes: bool,
+    food_positive: bool | None = None,
+):
     """Background task.
 
     Episode frames (necklace hardware, or a signed-in caller that opted in with
@@ -43,19 +56,25 @@ def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str, 
     whether the frame joins the wearer's open eating episode, and the episode is
     analyzed as a whole once it closes (services.episodes). Legacy one-shot
     uploads keep the per-photo analyze -> meal path. `use_episodes` is decided
-    by the caller (upload_photo); `source` is only recorded on the rows."""
+    by the caller (upload_photo); `source` is only recorded on the rows.
+    `food_positive` is the food gate's answer when upload_photo already ran
+    it (so the necklace hears it in the response); None runs it here."""
     closed_episode_id = None
+    live_episode_id = None
     try:
         sb = get_supabase_client()
         sb.table("photos").update({"status": PhotoStatus.ANALYZING}).eq("id", photo_id).execute()
 
         if use_episodes:
-            food_positive = check_food_present(compressed)
+            if food_positive is None:
+                food_positive = check_food_present(compressed)
             outcome = handle_frame(
                 user_id, photo_id, datetime.now(timezone.utc), food_positive, source=source
             )
             sb.table("photos").update({"status": PhotoStatus.COMPLETE}).eq("id", photo_id).execute()
             closed_episode_id = outcome.closed_episode_id
+            if outcome.action in (ACTION_OPENED, ACTION_ATTACHED):
+                live_episode_id = outcome.episode_id
             logger.info("Photo %s: %s episode %s", photo_id, outcome.action, outcome.episode_id)
         else:
             result = analyze_food(compressed)
@@ -87,6 +106,10 @@ def _process_photo(photo_id: str, user_id: str, compressed: bytes, source: str, 
                 finalize_episode(closed_episode_id)
             except Exception as e:
                 logger.warning("Episode %s: finalize failed: %s", closed_episode_id, type(e).__name__)
+        # Live meal: the dashboard shows food within seconds of the first
+        # eating frame instead of after the episode closes. Never raises.
+        if live_episode_id:
+            update_live_meal(live_episode_id)
         return
 
     # The photo is already COMPLETE at this point — a nutrition_daily refresh
@@ -174,12 +197,26 @@ async def upload_photo(
     # "phone", so the source stays truthful either way.
     use_episodes = source == "necklace" or pipeline == "episode"
 
-    background_tasks.add_task(_process_photo, photo_id, user["id"], compressed, source, use_episodes)
+    # Episode frames get the cheap food gate before the response, so the
+    # necklace learns right away whether the wearer is eating (it switches
+    # from motion-triggered shots to tracking on `eating: true`). A gate
+    # failure answers null and the background task retries the gate.
+    food_positive: bool | None = None
+    if use_episodes:
+        try:
+            food_positive = await run_in_threadpool(check_food_present, compressed)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Photo %s: food gate failed in request: %s", photo_id, type(e).__name__)
+
+    background_tasks.add_task(
+        _process_photo, photo_id, user["id"], compressed, source, use_episodes, food_positive
+    )
 
     return {
         "status": "accepted",
         "photo_id": photo_id,
         "pipeline": "episode" if use_episodes else "legacy",
+        "eating": food_positive if use_episodes else None,
     }
 
 

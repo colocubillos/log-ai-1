@@ -57,6 +57,7 @@ export default function Gallery() {
                     {new Date(m.started_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
                   </Text>
                   {m.episode?.state === 'analyzed' ? <Text style={styles.review}>Auto-logged · Review</Text> : null}
+                  {m.state === 'active' ? <Text style={styles.review}>● Eating now · updating</Text> : null}
                 </View>
                 {m.meal_items.map((i, k) => (
                   <View key={i.id ?? k} style={styles.itemRow}>

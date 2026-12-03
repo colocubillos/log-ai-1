@@ -72,6 +72,8 @@ export interface StagingMealItem {
 export interface StagingMeal {
   id: string;
   started_at: string;
+  /** 'active' = live meal: the wearer is still eating, numbers are a plate estimate that updates. */
+  state?: string;
   total_calories: number | null;
   meal_items: StagingMealItem[];
 }
