@@ -151,6 +151,8 @@ class ApiError extends Error {
   }
 }
 
+export type RecentPhoto = { id: string; created_at: string | null; meal_id: string | null; url: string | null };
+
 async function request<T>(path: string, options: RequestInit = {}, token?: string | null): Promise<T> {
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string> | undefined),
@@ -192,6 +194,10 @@ export const api = {
     const tz = encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone);
     const q = date ? `?date=${date}&tz=${tz}` : '';
     return request<{ meals: ListMeal[] }>(`/api/v1/meals${q}`, { method: 'GET' }, token).then((r) => r.meals);
+  },
+  /** Newest necklace photos (food or not), each with a short-lived signed URL. */
+  getRecentPhotos(token: string, limit = 48) {
+    return request<{ photos: RecentPhoto[] }>(`/api/v1/uploads/recent?limit=${limit}`, { method: 'GET' }, token).then((r) => r.photos);
   },
   getLastUpload(token: string) {
     return request<{ last_upload_at: string | null }>('/api/v1/uploads/latest', { method: 'GET' }, token);

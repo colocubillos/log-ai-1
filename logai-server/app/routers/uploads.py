@@ -235,3 +235,35 @@ def latest_upload(user: dict = Depends(get_current_user)):
     )
     rows = (res.data or []) if res is not None else []
     return {"last_upload_at": rows[0]["created_at"] if rows else None}
+
+
+@router.get("/recent")
+def recent_uploads(limit: int = 48, user: dict = Depends(get_current_user)):
+    """This user's newest photos (any photo, food or not), newest first, each
+    with a short-lived signed URL. Lets the web dashboard show what the
+    necklace is seeing even before a meal exists."""
+    from app.routers.episodes import _signed_urls  # local: avoid an import cycle
+
+    limit = max(1, min(limit, 100))
+    res = (
+        get_supabase_client()
+        .table("photos")
+        .select("id, created_at, storage_path, meal_id")
+        .eq("user_id", user["id"])
+        .order("created_at", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    rows = (res.data or []) if res is not None else []
+    urls = _signed_urls(get_supabase_client(), [r.get("storage_path") for r in rows])
+    return {
+        "photos": [
+            {
+                "id": r["id"],
+                "created_at": r.get("created_at"),
+                "meal_id": r.get("meal_id"),
+                "url": urls.get(r.get("storage_path") or ""),
+            }
+            for r in rows
+        ]
+    }

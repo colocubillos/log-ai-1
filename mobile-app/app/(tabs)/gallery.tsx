@@ -6,10 +6,11 @@ import { DeviceStatus } from '../../components/DeviceStatus';
 import { SourceBadge } from '../../components/SourceBadge';
 import { COLORS, RADIUS, SPACE } from '../../constants/theme';
 import { useAuth } from '../../context/AuthContext';
-import { api, ListMeal } from '../../lib/api';
+import { api, ListMeal, RecentPhoto } from '../../lib/api';
 import { usePolling } from '../../lib/usePolling';
 
 const REFRESH_MS = 30000;
+const PHOTOS_REFRESH_MS = 10000;
 
 const kcal = (m: ListMeal) =>
   Math.round(m.meal_items.length ? m.meal_items.reduce((n, i) => n + (i.calories ?? 0), 0) : m.total_calories ?? 0);
@@ -24,8 +25,36 @@ export default function Gallery() {
     REFRESH_MS,
     [token],
   );
+  // Every photo the necklace sent, food or not, so you can see what it sees.
+  const photos = usePolling<RecentPhoto[]>(
+    useCallback(async () => (token ? api.getRecentPhotos(token) : []), [token]),
+    PHOTOS_REFRESH_MS,
+    [token],
+  );
   // Signed photo URLs expire: refetch every time the tab is shown.
-  useFocusEffect(useCallback(() => { refresh(); }, [refresh]));
+  useFocusEffect(useCallback(() => { refresh(); photos.refresh(); }, [refresh, photos.refresh]));
+
+  const photoGrid = (
+    <View style={styles.photosBlock}>
+      <Text style={styles.sectionTitle}>Latest photos</Text>
+      {photos.data && photos.data.length ? (
+        <View style={styles.grid}>
+          {photos.data.map((p) => (
+            <View key={p.id} style={styles.cell}>
+              {p.url ? <Image source={{ uri: p.url }} style={styles.cellImg} /> : <View style={[styles.cellImg, styles.noThumb]} />}
+              <Text style={styles.cellTime}>
+                {p.created_at ? new Date(p.created_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' }) : ''}
+                {p.meal_id ? ' · meal' : ''}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : (
+        <Text style={styles.empty}>{photos.isLoading ? 'Loading…' : 'No photos yet.'}</Text>
+      )}
+      <Text style={styles.sectionTitle}>Meals</Text>
+    </View>
+  );
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
@@ -42,8 +71,13 @@ export default function Gallery() {
           keyExtractor={(m) => m.id}
           contentContainerStyle={styles.list}
           refreshControl={<RefreshControl refreshing={false} onRefresh={refresh} tintColor={COLORS.accent} />}
-          ListHeaderComponent={error ? <Text style={styles.error}>Refresh failed: {error.message}</Text> : null}
-          ListEmptyComponent={<Text style={styles.empty}>{isLoading ? 'Loading…' : 'No meals yet.'}</Text>}
+          ListHeaderComponent={
+            <>
+              {photoGrid}
+              {error ? <Text style={styles.error}>Refresh failed: {error.message}</Text> : null}
+            </>
+          }
+          ListEmptyComponent={<Text style={styles.empty}>{isLoading ? 'Loading…' : 'No meals yet. A meal appears once the necklace sees you eating.'}</Text>}
           renderItem={({ item: m }) => (
             <TouchableOpacity style={styles.card} activeOpacity={0.85} onPress={() => router.push(`/meal/${m.id}`)}>
               {m.thumbnail_url ? (
@@ -95,5 +129,11 @@ const styles = StyleSheet.create({
   itemKcal: { fontSize: 13, color: COLORS.textMuted, minWidth: 32, textAlign: 'right' },
   total: { fontSize: 14, fontWeight: '700', color: COLORS.text, marginTop: 6 },
   empty: { color: COLORS.textMuted, fontSize: 14, marginTop: 40, textAlign: 'center' },
+  photosBlock: { gap: SPACE.sm, marginBottom: SPACE.sm },
+  sectionTitle: { fontSize: 15, fontWeight: '700', color: COLORS.text, marginTop: SPACE.sm },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  cell: { width: 140 },
+  cellImg: { width: 140, height: 105, borderRadius: 8, backgroundColor: COLORS.track },
+  cellTime: { fontSize: 11, color: COLORS.textMuted, marginTop: 2 },
   error: { color: COLORS.danger, fontSize: 14, margin: 20, textAlign: 'center' },
 });
